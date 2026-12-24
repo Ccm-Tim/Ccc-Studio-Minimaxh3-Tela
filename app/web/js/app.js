@@ -9,7 +9,7 @@ import { render as renderQueue } from './pages/queue.js?v=5';
 import { render as renderEditor } from './pages/editor.js?v=5';
 import { render as renderCompare } from './pages/compare.js?v=5';
 import { render as renderSettings } from './pages/settings.js?v=5';
-import { initUiPrefs } from './ui_prefs.js?v=4';
+import { initUiPrefs } from './ui_prefs.js?v=5';
 
 initUiPrefs();
 

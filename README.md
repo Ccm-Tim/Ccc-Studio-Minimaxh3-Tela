@@ -6,7 +6,7 @@
 
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 推理引擎的本地 AI 视频创作工作台：项目工作台（Ccc Studio）+ 旧 WebUI 备用入口。生成、参考素材、实时预览、剪辑、合并、超分对比都在本地运行；不需要安装 Python/CUDA 运行环境，使用完整 Windows 包解压即可。
 
-- 当前公开版本：**v0.1.0**（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前公开版本：**v0.1.1**（见 [CHANGELOG.md](CHANGELOG.md)）
 - 仓库：<https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela>
 - 模型放置说明：[models/README.md](models/README.md)
 
@@ -16,7 +16,7 @@
 
 到仓库的 **[Releases](https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela/releases)** 页面下载：
 
-- `Ccc-Studio-Minimaxh3-Tela-v0.1.0-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
+- `Ccc-Studio-Minimaxh3-Tela-v0.1.1-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
 - 仓库源码（本页的 Code / zip）：只有程序代码、图标、启动脚本和文档，方便查看和 Review；需要自己准备运行环境。
 - 较大的运行库二进制因为 GitHub 单文件大小限制，不放进 Git，只放在 Releases。
 
@@ -82,7 +82,7 @@ models/
 - **超分对比**：RelayVSR x2 / SeedVR2 3B 支持；从作品库带入时自动选中原片，可选引擎与修饰符，A/B 同步预览；也支持浏览本机视频文件。
 - **Seed 模式**：每次随机、新建固定随机、复用最近实际种子；新任务记录实际使用种子。旧版任务未记录随机种子的无法回溯。
 - **参数与历史**：新任务记录模型/采样、生成耗时、实际种子和部分项目级设置快照；参数面板可查看完整任务 JSON 并复制。旧任务未保存的快照会明确标出“未记录”而不会乱猜。
-- **通用设置**：简体中文 / English (beta)、深色/浅色/跟随系统、字号。
+- **设置中心（左下角 ⚙）**：通用设置（简体中文 / English beta、深色/浅色/跟随系统、字号）下面依次是 **模型来源**（内置模型库状态、查找顺序、ComfyUI 目录保存/重扫、引擎/FFmpeg/运行时路径）和 **引擎设置**（文本编码器、量化、Spark、步缓存、CRF、像素格式、内存预算等）。引擎设置已从顶栏移入这里。
 
 更详细的功能说明和操作步骤见 `使用说明.txt`。
 

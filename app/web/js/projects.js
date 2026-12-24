@@ -3,11 +3,12 @@ import { api } from './api.js?v=10';
 import { el, toast, openModal, closeModal, framesToSeconds, secondsToFrames, snapFrames, mediaUrl,
          wireRefDrag, pushUploadingRef, finishUploadingRef, computeKnots } from './components.js?v=5';
 import { createPromptEditor, refreshPromptEditor, insertPromptAsset, syncPromptEditor } from './components/prompt_editor.js?v=1';
-import { initUiPrefs } from './ui_prefs.js?v=4';
+import { initUiPrefs, registerUiPrefsExtension } from './ui_prefs.js?v=5';
 import { initTips } from './tooltip.js?v=1';
 
 initUiPrefs();
 initTips();
+registerUiPrefsExtension(renderProjectPrefsExtra);
 
 const H3_SIZES = ['480x832', '832x480', '576x1024', '1024x576', '736x1280', '1280x736',
   '832x1216', '1216x832', '960x960', '1088x1920', '1920x1088', '1088x1088'];
@@ -1214,17 +1215,23 @@ async function backToGallery() {
 }
 
 // ============================================================ project page
-// ⚙️ 引擎与输出设置卡片：serve 级参数（量化/编码器/加速/输出/内存预算）
+// ⚙️ 引擎与输出设置：放在左下角设置弹窗的“模型来源”下方。
 // 每项显示当前生效值；应用后重启引擎并回读确认
-async function engineSettingsModal() {
-  const cfg = await (await fetch('/api/config')).json();
+async function engineSettingsPanel(cfg = null, modelData = null) {
+  cfg ||= await (await fetch('/api/config')).json();
+  modelData ||= await (await fetch('/api/models')).json();
   const d = cfg.defaults ||= {};
   const rb = cfg.ram_budget || '20G';
-  const modal = el(`<div class="col" style="width:720px;max-width:94vw;max-height:88vh;overflow:auto">
-    <h3>⚙️ 引擎与输出设置</h3>
-    <div class="muted" style="margin-bottom:10px">serve 级参数（改后需重启引擎生效）；右侧「生效」为当前运行值</div></div>`);
-  const grid = el(`<div class="grid3" style="gap:10px"></div>`);
-  modal.appendChild(grid);
+  const modal = el(`<section class="ui-pref-extra-section ui-pref-engine">
+    <div class="ui-pref-section ui-pref-major">引擎设置</div>
+    <div class="ui-pref-box">
+      <div class="ui-pref-hint" style="padding:12px 0 0">引擎与输出设置：serve 级参数，修改后需要重启引擎才会生效；每项下方“生效”为当前运行值。</div>
+      <div class="ui-pref-engine-grid grid3" style="gap:10px"></div>
+      <div class="ui-pref-engine-apply"></div>
+    </div>
+  </section>`);
+  const grid = el(`<div class="ui-pref-engine-grid grid3" style="gap:10px"></div>`);
+  modal.querySelector('.ui-pref-engine-grid').replaceWith(grid);
   // tip：标题悬停说明的键（见 tooltip.js 的 TIPS），可省略
   const tipAttr = (tip) => tip ? ` data-tip="${tip}"` : '';
   const mkSel = (label, id, cur, opts, curLabel, tip) => {
@@ -1247,8 +1254,7 @@ async function engineSettingsModal() {
   const encCur = (d.text_encoder || '').split('/').pop();
   const encSel = mkSel('文本编码器', 'es-text-enc', encCur,
     [['', '默认搜索']], encCur || '默认搜索');
-  const models = await (await fetch('/api/models')).json();
-  const encs = [...((models.bundled || {}).text_encoders || []), ...(models.h3_text_encoders || [])];
+  const encs = [...((modelData.bundled || {}).text_encoders || []), ...(modelData.h3_text_encoders || [])];
   const seen = new Set();
   for (const t of encs) {
     const n = t.name || t.rel || '';
@@ -1281,7 +1287,7 @@ async function engineSettingsModal() {
     [['yuv420p', '默认 yuv420p'], ['yuv444p', 'yuv444p']], '默认 yuv420p');
   mkInput('主机内存预算 (G)', 'es-ram', rb || '20G', '20G');
   // 应用
-  const apply = el(`<button class="btn warn" style="margin-top:14px;width:100%">⚙️ 应用引擎设置并重启引擎</button>`);
+  const apply = el(`<button class="btn warn" style="margin:14px 0 16px;width:100%">⚙️ 应用引擎设置并重启引擎</button>`);
   apply.onclick = async () => {
     apply.disabled = true;
     apply.textContent = '保存并重启引擎中…';
@@ -1303,8 +1309,84 @@ async function engineSettingsModal() {
     toast('引擎设置已应用并重启', 'ok', 5000);
     setTimeout(() => location.reload(), 1500);
   };
-  modal.appendChild(apply);
+  modal.querySelector('.ui-pref-engine-apply').appendChild(apply);
   return modal;
+}
+
+function buildModelSourceSection(cfg, modelData) {
+  const b = modelData?.bundled || {};
+  const bundledReady = !!b.exists;
+  const catCount = Object.keys(modelData?.categories || {}).length;
+  const extraStatus = modelData?.exists
+    ? `✓ 已连上 · ${catCount} 类额外模型可在下拉中选择（标📦的来自内置库）`
+    : '未连接（可选 — 没有它平台也能完整运行）';
+  const sec = el(`<section class="ui-pref-extra-section ui-pref-modelsource">
+    <div class="ui-pref-section ui-pref-major">模型来源</div>
+    <div class="ui-pref-box">
+      <div class="ui-pref-source-grid">
+        <div class="ui-pref-k">📦 内置模型库</div>
+        <div><b>models/</b>（本平台文件夹内）— 引擎首选，内置，解压即用${bundledReady ? ` · ✓ 就绪（主模型×${(b.diffusion_models || []).length} · LoRA×${(b.loras || []).length}）` : ' · ✗ 缺失'}</div>
+        <div class="ui-pref-k">查找顺序</div><div>内置 models/ → 下方 ComfyUI 目录（可选回退）→ HF 缓存</div>
+      </div>
+      <div class="ui-pref-sep"></div>
+      <div class="ui-pref-block">
+        <label class="ui-pref-label" for="ui-pref-models-dir">ComfyUI 模型目录 <span class="ui-pref-label-sub">可选回退：零拷贝复用你已有的其他模型，不影响内置库</span></label>
+        <div class="ui-pref-model-row">
+          <input id="ui-pref-models-dir" type="text" value="${escHtml(cfg.comfyui_models_dir || '')}" placeholder="留空 = 只用内置模型库">
+          <button class="btn small" id="ui-pref-models-save" type="button">保存</button>
+        </div>
+        <div class="ui-pref-hint" id="ui-pref-models-status">${escHtml(extraStatus)}</div>
+      </div>
+      <div class="ui-pref-sep"></div>
+      <div class="ui-pref-hint ui-pref-runtime-line">引擎: engine\\bin\\tela.exe（官方预编译包） · ffmpeg: tools\\ffmpeg · 运行时: runtime（嵌入式 Python，免安装）</div>
+    </div>
+  </section>`);
+  const inp = sec.querySelector('#ui-pref-models-dir');
+  const saveBtn = sec.querySelector('#ui-pref-models-save');
+  const statusEl = sec.querySelector('#ui-pref-models-status');
+  saveBtn.onclick = async () => {
+    saveBtn.disabled = true;
+    const oldText = saveBtn.textContent;
+    saveBtn.textContent = '保存中…';
+    try {
+      await api.setConfig({ comfyui_models_dir: inp.value.trim() });
+      const fresh = await api.getModels();
+      models = fresh;
+      const n = Object.keys(fresh.categories || {}).length;
+      const ok = !!fresh.exists;
+      statusEl.textContent = ok
+        ? `✓ 已保存并重新扫描 · ${n} 类额外模型可在下拉中选择（标📦的来自内置库）`
+        : '✓ 已保存 · 未连接（可选 — 没有它平台也能完整运行）';
+      statusEl.style.color = ok ? 'var(--ok)' : 'var(--warn)';
+      toast('模型来源已保存并重新扫描；刷新项目页面后模型下拉同步', 'ok', 5000);
+    } catch (e) {
+      toast(`保存模型来源失败: ${e.message}`, 'err', 5500);
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = oldText;
+    }
+  };
+  return sec;
+}
+
+async function renderProjectPrefsExtra(host) {
+  host.innerHTML = '<div class="ui-pref-hint">正在读取模型来源与引擎设置…</div>';
+  let cfg, modelData;
+  try {
+    [cfg, modelData] = await Promise.all([api.getConfig(), api.getModels()]);
+  } catch (e) {
+    host.innerHTML = `<div class="ui-pref-error">读取设置失败：${escHtml(e.message)}</div>`;
+    return;
+  }
+  if (!host.isConnected) return;
+  host.innerHTML = '';
+  host.appendChild(buildModelSourceSection(cfg, modelData));
+  try {
+    const eng = await engineSettingsPanel(cfg, modelData);
+    if (host.isConnected) host.appendChild(eng);
+  } catch (e) {
+    host.appendChild(el(`<div class="ui-pref-error">读取引擎设置失败：${escHtml(e.message)}</div>`));
+  }
 }
 
 async function renderProject(box) {
@@ -3843,10 +3925,6 @@ async function openUpscaleModal(initialSrc = '') {
 }
 
 // ------------------------------------------------------ boot
-// ⚙️ 引擎设置：顶栏按钮 → 独立设置面板（grid3 布局 + 当前生效显示）
-document.getElementById('btn-engset').onclick = async () => {
-  openModal(await engineSettingsModal());
-};
 document.getElementById('btn-upscale').onclick = async () => {
   await openUpscaleModal();
 };

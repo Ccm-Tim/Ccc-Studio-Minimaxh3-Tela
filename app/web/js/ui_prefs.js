@@ -15,6 +15,7 @@ let modalOpen = false;
 let textSeq = [];
 let attrSeq = [];
 let modifying = false;
+let extraRenderer = null;
 
 const EN = {
   '通用设置': 'General settings',
@@ -27,6 +28,7 @@ const EN = {
   '字号大小': 'Font size',
   '仅影响界面显示的字号': 'Changes interface text size only',
   '设置自动保存在此浏览器': 'Saved automatically in this browser',
+  '外观偏好自动保存在此浏览器；模型来源与引擎设置保存到本机': 'Appearance is saved in this browser; model sources and engine settings are saved locally',
   '恢复默认': 'Restore defaults',
   '完成': 'Done',
   '简体中文': '简体中文',
@@ -146,6 +148,9 @@ function resolvedTheme(theme = prefs.theme) {
   return theme === 'light' ? 'light' : 'dark';
 }
 export function getUiPrefs() { return { ...prefs }; }
+export function registerUiPrefsExtension(fn) {
+  extraRenderer = typeof fn === 'function' ? fn : null;
+}
 
 export function applyUiPrefs() {
   const root = document.documentElement;
@@ -257,7 +262,7 @@ function themeIcon(kind) {
 
 function prefsMarkup() {
   const themes = [['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']];
-  return `<div class="ui-pref-dialog" role="dialog" aria-modal="true" aria-label="${t('通用设置')}">
+  return `<div class="ui-pref-dialog${extraRenderer ? ' ui-pref-dialog-wide' : ''}" role="dialog" aria-modal="true" aria-label="${t('通用设置')}">
     <div class="ui-pref-head"><h3>${t('通用设置')}</h3><button class="ui-pref-close" type="button" aria-label="${t('关闭')}" title="${t('关闭')}">✕</button></div>
     <div class="ui-pref-section">${t('常规')}</div>
     <div class="ui-pref-box">
@@ -277,7 +282,8 @@ function prefsMarkup() {
         <div class="ui-pref-fontwrap"><select id="ui-pref-font" class="ui-pref-select" aria-label="${t('字号大小')}">${FONT_SIZES.map(n => `<option value="${n}" ${n === prefs.fontSize ? 'selected' : ''}>${n}</option>`).join('')}</select><span>px</span></div>
       </div>
     </div>
-    <div class="ui-pref-foot"><span>${t('设置自动保存在此浏览器')}</span><button type="button" class="btn small ghost" id="ui-pref-reset">${t('恢复默认')}</button></div>
+    <div id="ui-pref-extra" class="ui-pref-extra"></div>
+    <div class="ui-pref-foot"><span>${t('外观偏好自动保存在此浏览器；模型来源与引擎设置保存到本机')}</span><button type="button" class="btn small ghost" id="ui-pref-reset">${t('恢复默认')}</button></div>
   </div>`;
 }
 
@@ -299,6 +305,19 @@ function renderDialog() {
   layer.innerHTML = prefsMarkup();
   dialog = layer.firstElementChild;
   bindDialog();
+  const extraHost = dialog.querySelector('#ui-pref-extra');
+  if (extraHost && extraRenderer) {
+    Promise.resolve()
+      .then(() => extraRenderer(extraHost))
+      .catch((e) => {
+        if (!extraHost.isConnected) return;
+        extraHost.textContent = '';
+        const err = document.createElement('div');
+        err.className = 'ui-pref-error';
+        err.textContent = `读取扩展设置失败：${e?.message || e}`;
+        extraHost.appendChild(err);
+      });
+  }
 }
 
 export function setUiPreferences(patch) {

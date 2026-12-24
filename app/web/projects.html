@@ -7,7 +7,7 @@
 <script>
 (function(){try{var p=JSON.parse(localStorage.getItem('ccc.studio.prefs.v1')||'{}');var th=p.theme||'dark';var light=th==='light'||(th==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches);document.documentElement.dataset.theme=light?'light':'dark';var fs=Number(p.fontSize)||14;if(fs<12||fs>20)fs=14;document.documentElement.style.setProperty('--ui-scale',String(fs/14));if(p.lang==='en')document.documentElement.lang='en';}catch(e){}})();
 </script>
-<link rel="stylesheet" href="css/style.css?v=27">
+<link rel="stylesheet" href="css/style.css?v=28">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
 </head>
 <body>
@@ -20,7 +20,6 @@
     <span class="mode-track"></span><span class="mode-text">性能优先</span>
   </label>
   <button id="btn-queue" class="btn small ghost">队列</button>
-  <button id="btn-engset" class="btn small ghost" title="文本编码器 / 量化 / Spark / 步缓存 / CRF / 像素格式 / 内存预算">⚙️ 引擎设置</button>
   <button id="btn-upscale" class="btn small ghost" title="超分对比 — RelayVSR / SeedVR2">🔬 超分对比</button>
   <div class="perf" id="perf-strip">
     <span class="pchip" id="pf-cpu">CPU <b>–</b></span>
@@ -42,6 +41,6 @@
 
 <div id="toasts"></div>
 <div id="modal-root"></div>
-<script type="module" src="js/projects.js?v=52"></script>
+<script type="module" src="js/projects.js?v=53"></script>
 </body>
 </html>
