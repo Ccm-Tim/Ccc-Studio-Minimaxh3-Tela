@@ -1,0 +1,30 @@
+# Local model weights (do not publish; folders keep .gitkeep)
+models/*/*
+!models/*/.gitkeep
+
+# User projects, generated media, logs, uploads, prompt library
+projects/
+outputs/
+提示词库/
+*.lnk
+DEV_HANDOFF.md
+
+# Machine-local configuration / secrets
+config.json
+.env
+.env.*
+*.pem
+*.key
+
+# Large third-party binaries downloaded via the Release bundle, not Git
+runtime/
+engine/
+tools/ffmpeg/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Update scratch files
+*.ccai-new
+*.ccai-new.*

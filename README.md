@@ -1,0 +1,126 @@
+# Ccc Studio-Minimaxh3-Tela
+
+> **⚠️ 个人测试用的实验性半成品，仅供学习交流。**
+> 这个项目还在持续开发完善，功能、界面、接口都可能随时调整，不保证稳定或兼容旧数据。
+> 感兴趣的可以下载尝鲜；请先备份自己的项目、模型与生成结果。
+
+基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 推理引擎的本地 AI 视频创作工作台：项目工作台（Ccc Studio）+ 旧 WebUI 备用入口。生成、参考素材、实时预览、剪辑、合并、超分对比都在本地运行；不需要安装 Python/CUDA 运行环境，使用完整 Windows 包解压即可。
+
+- 当前公开版本：**v0.1.0**（见 [CHANGELOG.md](CHANGELOG.md)）
+- 仓库：<https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela>
+- 模型放置说明：[models/README.md](models/README.md)
+
+## 下载与第一次打开
+
+### 推荐：下载完整 Windows 尝鲜包
+
+到仓库的 **[Releases](https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela/releases)** 页面下载：
+
+- `Ccc-Studio-Minimaxh3-Tela-v0.1.0-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
+- 仓库源码（本页的 Code / zip）：只有程序代码、图标、启动脚本和文档，方便查看和 Review；需要自己准备运行环境。
+- 较大的运行库二进制因为 GitHub 单文件大小限制，不放进 Git，只放在 Releases。
+
+解压后建议把文件夹放在 **纯 ASCII 路径**下（例如 `D:\CCai-Minimaxh3-TeLa`；Tela 在 Windows 对非 ASCII 模型路径敏感）。不要在压缩包里直接运行。
+
+1. 按 [models/README.md](models/README.md) 下载模型，把文件放进对应的 `models/` 子目录（`diffusion_models`、`text_encoders`、`vae`、`vae_approx`、`upscale_models`、`loras`）。
+2. 双击 `scripts\创建桌面快捷方式.bat` 生成两个本地快捷方式到桌面/根目录；或者直接运行 `scripts\start_webui.bat` 打开调试控制台启动。
+3. 点 **Ccc Studio** 快捷方式打开项目工作台（`/projects.html`）。首次加载模型可能需要几分钟；首次启动不会预占全部显存。
+4. 旧 WebUI 是备用入口，部分旧功能还在整理中，日常推荐用 Ccc Studio 项目工作台。
+
+> 完整包包含的 FFmpeg、Tela 等第三方组件各有自己的许可，见 [NOTICE.md](NOTICE.md)。模型授权请以各模型作者为准。
+
+## 模型：不在仓库里
+
+公开仓库和 Release 包都**不含任何模型文件**。`models/` 下只有六个空分类目录和一份填写建议：
+
+```text
+models/
+├─ README.md                ← 建议下载的文件名、用途和放置位置
+├─ diffusion_models/        主模型（DiT）
+├─ text_encoders/           文本编码器
+├─ loras/                   加速 LoRA / 风格 LoRA
+├─ upscale_models/          RelayVSR / SeedVR2 超分模型
+├─ vae/                     视频 VAE、音频 VAE、超分配套 VAE
+└─ vae_approx/              TAEH3 实时预览解码器
+```
+
+建议的入门组合（详细文件名与备选见 [models/README.md](models/README.md)）：
+
+- `diffusion_models/minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors`
+- `text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`
+- `vae/minimax_h3_video_vae_int8_convrot.safetensors`
+- `vae/minimax_h3_audio_vae_fp32.safetensors`
+- 可选：`vae_approx/taeh3_decoder_int8.safetensors`、`upscale_models/relayvsr_x2_lightx2v_int8_convrot.safetensors`、`upscale_models/seedvr2_3b_int8_convrot.safetensors`
+- 可选 LoRA：`loras/accel/pika_h3_flex_ref2va.safetensors`、`loras/accel/dmad_minimax_h3_8step_full_critic.safetensors`、`loras/accel/dmad_minimax_h3_4step_rank39.safetensors`、`loras/cinema/H3_Cinema_V2.0.safetensors` 等
+
+想复用自己已有的 ComfyUI 模型，可以在设置里填写 ComfyUI 的 models 目录；但请确认文件名、量化和 VAE 配套关系。修改模型配置后先用低分辨率、短帧数试跑。
+
+## 检查更新
+
+项目根目录新增了双击就能用的更新检查器：
+
+- `检查更新.bat`（英文别名 `check_update.bat`）
+- 实际逻辑：`tools\updater\update.py`，只依赖 Python 标准库。
+
+它会访问 GitHub Release 的最新版本并与根目录的 `VERSION` 比较。只有 GitHub 版本更高时才会提示是否确认更新；点“否”不会下载任何东西。点“确认更新”后才会下载并替换程序本体。更新前建议关闭 Ccc Studio；如果更新器检测到本地服务或任务还在运行，会中止并提示先关闭，避免任务中断或文件占用。
+
+**更新器只修改这些程序文件/目录**：`app/`、`assets/`、`scripts/`、`tools/updater/`、`旧启动器（备用）/`，以及根目录的启动脚本、文档和 `VERSION`。
+
+**更新器绝不触碰**：`models/`（所有模型全部保留）、`projects/`、`outputs/`、`config.json`、`提示词库/`、`runtime/`、`engine/`、`tools/ffmpeg/`。它会先备份旧程序文件到 `%LOCALAPPDATA%\CccStudioUpdater\backups\`，再在更新前后比较保护路径指纹；发现问题中止并回滚。更新不需要重新下载模型。更多细节见 [tools/updater/README.md](tools/updater/README.md)。
+
+## 主要功能
+
+- **项目卡片墙**：新建、进入、导入/导出项目；项目参数自动保存，也可 Ctrl+S；卡片拖动排序、搜索、创建/更新时间筛选与排序。
+- **视频生成组**：每组独立提示词、参考素材、画面比例、分辨率、时长/MP、Seed、模型与采样设置；支持组折叠、图钉固定、拖拽排布和宽屏自适应。
+- **参考素材**：图片、视频、音频三类参考；支持点击多选上传，也支持从资源管理器把文件拖到对应区域自动上传（高亮提示、同类/数量校验、拖入外部文件不会让浏览器打开文件）。视频可裁剪选区、限分辨率、决定是否带参考音轨。
+- **提示词素材标签**：`<Picture n>`、`<Video n>`、`<Audio n>` 内联显示素材小预览，可点击插入。
+- **生成组实时预览**：右侧小窗显示 Tela 实时帧并显示进度/等待/无帧原因/完成/失败；点击放大居中，再点或 Esc 缩回。自动预算按本机物理内存自适应（32GB→320MB，内存越大额度越高），超过预算自动关闭并可风险确认后强制用 `linear` 轻量预览；不修改正在运行的任务。
+- **一键生成与链式任务**：多组按顺序排入队列；后台队列可关页面继续；支持串行队列、暂停/恢复、重试、显存释放与稳定模式冷启。
+- **无缝衔接**：第 2 组起可启用 39 帧音视频同锁接力；自动验证前 39 帧画面和音轨，音频锁定未确认不会丢掉已生成的视频，而是标记提示、允许合并或重生成。
+- **剪辑台**：从作品库添加或导入外部视频；排序、裁剪、过渡、重叠帧裁切、颜色匹配；合并成片可预览/下载/打开所在文件夹。
+- **作品库选择器**：显示视频大小、时长、帧率、分辨率、帧数、生成耗时；一卡多操作——送剪辑台（可连续添加多个且不关窗）、带入超分对比、查看并复制生成参数（模型/采样/提示词/种子/参考素材/完整任务 JSON）、打开文件夹。
+- **超分对比**：RelayVSR x2 / SeedVR2 3B 支持；从作品库带入时自动选中原片，可选引擎与修饰符，A/B 同步预览；也支持浏览本机视频文件。
+- **Seed 模式**：每次随机、新建固定随机、复用最近实际种子；新任务记录实际使用种子。旧版任务未记录随机种子的无法回溯。
+- **参数与历史**：新任务记录模型/采样、生成耗时、实际种子和部分项目级设置快照；参数面板可查看完整任务 JSON 并复制。旧任务未保存的快照会明确标出“未记录”而不会乱猜。
+- **通用设置**：简体中文 / English (beta)、深色/浅色/跟随系统、字号。
+
+更详细的功能说明和操作步骤见 `使用说明.txt`。
+
+## 仓库结构
+
+```text
+app/server/          FastAPI 后端（队列、渲染、合并、超分、模型扫描）
+app/web/             前端：项目工作台 projects.html、旧 WebUI index.html
+assets/icons/        项目图标
+scripts/             启动、安装、快捷方式生成脚本
+tools/updater/       检查更新器（标准库 Python）
+models/              仅空目录占位 + 放置说明（模型不发布）
+README.md / 使用说明.txt / CHANGELOG.md / NOTICE.md
+VERSION              当前版本号（更新器使用）
+检查更新.bat          双击检查 GitHub Release 更新
+config.example.json  示例配置（真实 config.json 不入库）
+```
+
+**不会入库/不会发布的内容**：`models/` 内模型权重，`projects/` 项目文件，`outputs/` 生成视频/图片/上传/日志，`提示词库/`，`config.json`，本机 `.lnk` 快捷方式，以及 `runtime/`、`engine/`、`tools/ffmpeg/` 这些仅随完整 Release 提供的大体积运行库。仓库里的 `.gitignore` 也屏蔽了这些路径以防误提交。
+
+## 隐私与用户数据
+
+- 公开仓库由单独的构建目录生成，不直接提交工作目录；只包含程序代码、图标、文档、脚本与空的模型目录。
+- 不包含本机用户名/个人路径、项目 ID、提示词、参考图、成片、生成日志或真实 `config.json`。
+- 更新只处理程序白名单，**不会删改本地已经下好的模型、素材、项目或输出**。
+- 模型、第三方引擎和 FFmpeg 的许可请见 [NOTICE.md](NOTICE.md)；本项目不包含模型权重。
+
+## 内存与稳定性建议
+
+- 1080p 长片段（如 1920×1088、300+ 帧）对 16GB 显存、32GB 内存都很吃紧。稳定模式会在每段渲染后停止并重新冷启引擎，长任务会自动关闭预览；更稳但更慢。
+- 出现 host RAM / out of memory 时先关闭不必要的大内存程序，优先降低分辨率/帧数；不要盲目压低 `ram_budget`。
+- 模型、LoRA 或量化更换后，先做短低分辨率样片验证；保持主模型、文本编码器、VAE 的配套关系。
+- 输出和日志通常在 `outputs/`；你的项目 JSON 和素材都在 `projects/`。公开前不要把这些目录上传到任何仓库。
+
+## 致谢与许可
+
+- [sfumato-ai/tela](https://github.com/sfumato-ai/tela)：C++/CUDA 推理引擎，许可见上游仓库和完整包内许可证。
+- [panxxpan/Tela-H3-Studio](https://github.com/panxxpan/Tela-H3-Studio)、[ComfyUI-Mie-Tela](https://github.com/MieMieeeee/ComfyUI-Mie-Tela)：设计与功能参考。
+- 其它第三方组件及使用声明见 [NOTICE.md](NOTICE.md)。
+
+> **再次提醒：这是个人测试用的实验性半成品，仅供学习交流，项目仍在持续开发完善。** 欢迎感兴趣的朋友尝鲜和反馈，但请自行评估风险并保存好自己的模型、项目和数据。

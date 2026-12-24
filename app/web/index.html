@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tela H3 Studio — 创作中台</title>
+<script>
+(function(){try{var p=JSON.parse(localStorage.getItem('ccc.studio.prefs.v1')||'{}');var th=p.theme||'dark';var light=th==='light'||(th==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches);document.documentElement.dataset.theme=light?'light':'dark';var fs=Number(p.fontSize)||14;if(fs<12||fs>20)fs=14;document.documentElement.style.setProperty('--ui-scale',String(fs/14));if(p.lang==='en')document.documentElement.lang='en';}catch(e){}})();
+</script>
+<link rel="stylesheet" href="css/style.css?v=27">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
+</head>
+<body>
+<header id="topbar">
+  <div class="brand">🎬 Tela H3 <span class="brand-sub">Studio</span></div>
+  <div id="engine-badge" class="badge off">引擎离线</div>
+  <div id="gpu-badge" class="badge dim">GPU —</div>
+  <div id="queue-badge" class="badge dim">队列 0</div>
+  <div class="perf" id="perf-strip">
+    <span class="pchip" id="pf-cpu">CPU <b>–</b></span>
+    <span class="pchip" id="pf-ram">内存 <b>–</b></span>
+    <span class="pchip" id="pf-vram">显存 <b>–</b></span>
+    <span class="pchip" id="pf-temp"><b>–°C</b></span>
+  </div>
+  <div class="spacer"></div>
+  <div id="vram-bar" title="引擎显存占用"><div id="vram-fill"></div><span id="vram-text"></span></div>
+  <button id="btn-engine" class="btn small">启动引擎</button>
+  <button id="btn-free" class="btn small ghost" title="释放显存(权重卸载)">释放显存</button>
+  <button id="btn-ram" class="btn small ghost" title="释放内存：引擎权重卸载 + GC + 工作集修剪">🧹 释放内存</button>
+</header>
+
+<nav id="nav">
+  <button class="nav-btn active" data-page="studio">🎬 视频生成</button>
+  <button class="nav-btn" data-page="image">🖼 图片生成</button>
+  <button class="nav-btn" data-page="workbench">🎞 多段分镜</button>
+  <button class="nav-btn" data-page="queue">📋 任务队列</button>
+  <button class="nav-btn" data-page="editor">✂ 剪辑台</button>
+  <button class="nav-btn" data-page="compare">🔬 超分对比</button>
+  <button class="nav-btn" data-page="settings">⚙ 设置</button>
+</nav>
+
+<main id="main">
+  <section id="page-studio" class="page active"></section>
+  <section id="page-image" class="page"></section>
+  <section id="page-workbench" class="page"></section>
+  <section id="page-queue" class="page"></section>
+  <section id="page-editor" class="page"></section>
+  <section id="page-compare" class="page"></section>
+  <section id="page-settings" class="page"></section>
+</main>
+
+<div id="toasts"></div>
+<div id="modal-root"></div>
+
+<script type="module" src="js/app.js?v=9"></script>
+</body>
+</html>

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Ccc Studio</title>
+<script>
+(function(){try{var p=JSON.parse(localStorage.getItem('ccc.studio.prefs.v1')||'{}');var th=p.theme||'dark';var light=th==='light'||(th==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches);document.documentElement.dataset.theme=light?'light':'dark';var fs=Number(p.fontSize)||14;if(fs<12||fs>20)fs=14;document.documentElement.style.setProperty('--ui-scale',String(fs/14));if(p.lang==='en')document.documentElement.lang='en';}catch(e){}})();
+</script>
+<link rel="stylesheet" href="css/style.css?v=27">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
+</head>
+<body>
+<header id="topbar">
+<div class="brand">🎬 Ccc Studio</div>
+  <div id="engine-badge" class="badge off">引擎离线</div>
+  <button id="btn-engine" class="btn small">启动引擎</button>
+  <label id="perf-mode-wrap" class="mode-switch" title="稳定模式：每段渲染后释放引擎；开启性能优先可保留热引擎，但会持续占用主机内存和显存">
+    <input type="checkbox" id="perf-mode">
+    <span class="mode-track"></span><span class="mode-text">性能优先</span>
+  </label>
+  <button id="btn-queue" class="btn small ghost">队列</button>
+  <button id="btn-engset" class="btn small ghost" title="文本编码器 / 量化 / Spark / 步缓存 / CRF / 像素格式 / 内存预算">⚙️ 引擎设置</button>
+  <button id="btn-upscale" class="btn small ghost" title="超分对比 — RelayVSR / SeedVR2">🔬 超分对比</button>
+  <div class="perf" id="perf-strip">
+    <span class="pchip" id="pf-cpu">CPU <b>–</b></span>
+    <span class="pchip" id="pf-ram">内存 <b>–</b></span>
+    <span class="pchip" id="pf-vram">显存 <b>–</b></span>
+    <span class="pchip" id="pf-temp"><b>–°C</b></span>
+  </div>
+  <div class="spacer"></div>
+  <button id="btn-ram" class="btn small ghost" title="释放内存：引擎权重卸载 + GC + 工作集修剪">🧹 释放内存</button>
+  <button id="btn-free" class="btn small ghost" title="释放显存（卸载引擎权重）">释放显存</button>
+  <a href="/" target="_blank" class="badge dim" style="text-decoration:none" title="旧版 WebUI（部分功能仍待完善，暂不推荐作为主入口）">旧WebUI ↗</a>
+  <button id="btn-stop" class="btn small ghost" title="停止后台服务">停止服务</button>
+</header>
+
+<main id="main" style="flex:1;overflow:auto;padding:18px">
+  <section id="view-gallery"></section>
+  <section id="view-project" style="display:none"></section>
+</main>
+
+<div id="toasts"></div>
+<div id="modal-root"></div>
+<script type="module" src="js/projects.js?v=52"></script>
+</body>
+</html>
