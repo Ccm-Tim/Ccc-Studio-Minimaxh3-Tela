@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -162,10 +163,9 @@ def unpack_source_archive(zip_path: Path, work: Path) -> Path:
 
 
 def _is_allowed(rel: str) -> bool:
-    p = PurePosixPath(rel)
     if rel in UPDATE_FILES:
         return True
-    return len(p.parts) >= 2 and p.parts[0] in UPDATE_DIRS
+    return any(rel.startswith(d.rstrip("/") + "/") for d in UPDATE_DIRS)
 
 
 def _allowed_files(root: Path):
@@ -227,13 +227,24 @@ def _restore_backup(root: Path, backup_path: Path) -> None:
     for rel in list(_allowed_files(root)):
         if rel not in wanted:
             try:
-                (root / rel).unlink()
+                target = root / rel
+                try:
+                    os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+                target.unlink()
             except OSError:
                 pass
     with zipfile.ZipFile(backup_path, "r") as zf:
         for info in zf.infolist():
             target = root / info.filename
             target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                # Some bundled icons are read-only; clear that bit before rewriting.
+                try:
+                    os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
             with zf.open(info, "r") as src, open(target, "wb") as dst:
                 shutil.copyfileobj(src, dst, length=1024 * 1024)
 
@@ -256,6 +267,13 @@ def _copy_package(pkg: Path, root: Path) -> int:
             raise UpdateError(f"更新包包含符号链接：{rel}")
         dst = root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            # Windows os.replace fails when the destination is read-only (the
+            # shipped icon assets are). Make the destination writable first.
+            try:
+                os.chmod(dst, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
         tmp = dst.with_name(dst.name + ".ccai-new")
         shutil.copyfile(src, tmp)
         os.replace(tmp, dst)
@@ -415,7 +433,7 @@ def main(argv=None) -> int:
             else:
                 ui.error(f"检测到 Ccc Studio 本地服务正在运行（端口 {port}）。\n为避免文件占用和混合旧/新代码，请先关闭 Ccc Studio 后再重新双击检查更新。\n本次没有下载或修改任何文件。")
             return 2
-    print(f"[更新] 已确认：v{local} → v{tag}，开始下载更新包…", flush=True)
+    print(f"[更新] 已确认：v{local} → {tag}，开始下载更新包…", flush=True)
     try:
         with tempfile.TemporaryDirectory(prefix="ccai_update_") as td:
             work = Path(td)
