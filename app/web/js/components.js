@@ -139,9 +139,15 @@ function _betaQuantile(t, a, b) {  // 二分求 Beta 分布分位数
  * 调度器预设 → knots CSV（n 步 → n+1 个 sigma，末尾 0）。
  * 返回 null 表示 preset 为空（用引擎默认 shift 曲线）。
  * 支持: 'simple'(均匀) | 'karras'(ρ=7) | 'exponential'(指数) | 'beta57' | 'beta'
+ *       | 'h3_progressive_v2'(固定 15 步的 H3 V2 渐进曲线)
  */
 export function computeKnots(preset, steps) {
   if (!preset) return null;
+  // Cobijada 精炼模型在 TelaCanvas 0.0.7 的实测预设（15 步、16 个节点）。
+  // 固定返回完整曲线，不能按步骤数缩放；调用方会用节点数-1 覆盖 steps。
+  if (preset === 'h3_progressive_v2') {
+    return '1,0.99,0.975,0.95,0.915,0.87,0.81,0.735,0.645,0.545,0.435,0.325,0.22,0.13,0.055,0';
+  }
   const n = Math.max(2, Math.min(90, parseInt(steps) || 6));
   const r4 = (v) => +v.toFixed(4);
   const arr = [];
@@ -162,8 +168,14 @@ export function computeKnots(preset, steps) {
       arr.push(r4(Math.exp(Math.log(smax) + t * (Math.log(smin) - Math.log(smax)))));
     }
     arr.push(0);
-  } else if (preset === 'beta57' || preset === 'beta') {
-    const a = preset === 'beta57' ? 0.57 : 0.6;
+  } else if (preset === 'beta57') {
+    // ComfyUI / RES4LYF 的 beta57 是 beta_scheduler(alpha=0.5, beta=0.7)，
+    // 不是“α=β=0.57”。ComfyUI 取 beta.ppf(1 - i/n, α, β) 的高噪声→低噪声序列。
+    for (let i = 0; i < n; i++) arr.push(r4(_betaQuantile(1 - i / n, 0.5, 0.7)));
+    arr.push(0);
+  } else if (preset === 'beta') {
+    // ComfyUI 默认 beta scheduler: alpha=beta=0.6。
+    const a = 0.6;
     for (let i = 0; i <= n; i++) arr.push(r4(1 - _betaQuantile(i / n, a, a)));
   } else {
     return null;

@@ -7,6 +7,11 @@
   "gpu_device": 0,
   "ram_budget": "16G",
   "vram_budget": "",
+  "output_naming": {
+    "enabled": true,
+    "video_prefix": "H3CSVideo",
+    "image_prefix": "H3CSImage"
+  },
   "defaults": {
     "checkpoint": "",
     "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",

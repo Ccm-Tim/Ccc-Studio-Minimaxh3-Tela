@@ -49,6 +49,12 @@ DEFAULT_CONFIG = {
     "gpu_device": 0,
     "ram_budget": "16G",       # TELA_RAM_BUDGET: host-RAM cap for tela (decode/upscaler buffers)
     "vram_budget": "",         # TELA_VRAM_BUDGET: e.g. "12gb" cap; empty = auto
+    # Human-readable output filenames: <prefix><YYYY-MM-DD>-<daily sequence>
+    "output_naming": {
+        "enabled": True,
+        "video_prefix": "H3CSVideo",
+        "image_prefix": "H3CSImage",
+    },
     # --- render defaults (applied to tela serve launch args) --------------
     "defaults": {
         "checkpoint": "",

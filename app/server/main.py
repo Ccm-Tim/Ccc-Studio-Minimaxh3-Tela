@@ -19,7 +19,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, engine, ffmpeg_ops, jobs, metrics, models_scan, netports, projects, tela_client
+from . import config, engine, ffmpeg_ops, jobs, metrics, models_scan, netports, output_names, projects, tela_client
 
 app = FastAPI(title="Tela H3 Studio", version="0.1.0")
 
@@ -92,6 +92,21 @@ def api_config_set(patch: dict):
     try:
         return config.update_config(patch)
     except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+# ------------------------------------------------------- output naming
+
+@app.get("/api/output-naming")
+def api_output_naming_get():
+    return output_names.describe()
+
+
+@app.post("/api/output-naming")
+def api_output_naming_set(patch: dict):
+    try:
+        return output_names.update_settings(patch)
+    except ValueError as exc:
         raise HTTPException(400, str(exc))
 
 

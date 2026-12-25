@@ -1024,3 +1024,32 @@ html[data-theme="light"] .ui-theme-btn.active { background: #f1f6ff; }
   .ref-video-modal { width: 94vw; max-width: 94vw; }
   .rv-top-grid { grid-template-columns: 1fr 1fr; }
 }
+
+/* ---------- 任务队列顶部：输出命名 ---------- */
+.oname-card {
+  display: flex; flex-direction: column; gap: 9px;
+  padding: 11px 12px 10px; border: 1px solid var(--line); border-left: 3px solid var(--acc);
+  border-radius: var(--r); background: linear-gradient(135deg, var(--bg3), var(--bg2));
+}
+.oname-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.oname-title { font-weight: 700; color: var(--txt); }
+.oname-sub { margin-left: 7px; color: var(--txt2); font-size: calc(12px * var(--ui-scale, 1)); font-weight: 400; }
+.oname-check { display: inline-flex; align-items: center; gap: 5px; margin: 0; color: var(--txt); font-weight: 600; white-space: nowrap; cursor: pointer; }
+.oname-check input { width: 15px; height: 15px; margin: 0; accent-color: var(--acc); cursor: pointer; }
+.oname-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.oname-fields label { display: flex; flex-direction: column; gap: 4px; color: var(--txt2); font-size: calc(12px * var(--ui-scale, 1)); font-weight: 400; }
+.oname-fields input {
+  width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--bg); color: var(--txt); font: inherit; font-family: ui-monospace, Consolas, monospace;
+}
+.oname-fields input:focus { outline: none; border-color: var(--acc); box-shadow: 0 0 0 2px rgba(79,140,255,.18); }
+.oname-fields input:disabled { opacity: .45; cursor: not-allowed; }
+.oname-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 10px; }
+.oname-pv { min-width: 0; color: var(--txt2); font-size: calc(12px * var(--ui-scale, 1)); line-height: 1.65; overflow-wrap: anywhere; }
+.oname-pv code { color: var(--txt); font-family: ui-monospace, Consolas, monospace; }
+.oname-tip { color: var(--txt2); font-size: calc(11px * var(--ui-scale, 1)); line-height: 1.5; }
+@media (max-width: 560px) {
+  .oname-head { align-items: flex-start; flex-direction: column; }
+  .oname-sub { display: block; margin: 2px 0 0; }
+  .oname-fields { grid-template-columns: 1fr; }
+}

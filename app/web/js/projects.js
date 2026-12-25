@@ -1,7 +1,7 @@
 // 🎬 项目视频工作台 — 项目卡片墙 → 项目内页（生成 + 排序 + 剪辑 + 合并输出）
-import { api } from './api.js?v=10';
+import { api } from './api.js?v=11';
 import { el, toast, openModal, closeModal, framesToSeconds, secondsToFrames, snapFrames, mediaUrl,
-         wireRefDrag, pushUploadingRef, finishUploadingRef, computeKnots } from './components.js?v=5';
+         wireRefDrag, pushUploadingRef, finishUploadingRef, computeKnots } from './components.js?v=6';
 import { createPromptEditor, refreshPromptEditor, insertPromptAsset, syncPromptEditor } from './components/prompt_editor.js?v=1';
 import { initUiPrefs, registerUiPrefsExtension } from './ui_prefs.js?v=5';
 import { initTips } from './tooltip.js?v=1';
@@ -289,6 +289,7 @@ let clipStrength = 0.6;
 let clipAudio = 'transition';
 let queuePanelOpen = false;
 let queueAutoFree = false;
+let outputNaming = { enabled: true, video_prefix: 'H3CSVideo', image_prefix: 'H3CSImage' };
 let _clipsSig = '';    // 片段列表数据签名：轮询时没变化就不重建 DOM（防缩略图闪烁）
 let _queueSig = '';    // 队列面板数据签名：同上
 const GALLERY_SORT_KEY = 'ccc.studio.gallery_sort';
@@ -1433,7 +1434,12 @@ async function renderProject(box) {
   if (models) {
     const b = models.bundled || {};
     const ckChoices = [];
-    (b.diffusion_models || []).forEach(f => ckChoices.push({ path: f.path, name: f.name, label: `📦 ${f.name}` }));
+    (b.diffusion_models || []).forEach(f => {
+      let label = `📦 ${f.name}`;
+      if (/Cobijada.*_tela\.safetensors$/i.test(f.name)) label += '（Tela 兼容）';
+      else if (/^Cobijada.*\.safetensors$/i.test(f.name)) label += '（原始，Tela 0.5.26 不兼容）';
+      ckChoices.push({ path: f.path, name: f.name, label });
+    });
     (models.h3_diffusion || []).filter(f => !(b.diffusion_models || []).some(x => x.name === f.name))
       .forEach(f => ckChoices.push({ path: f.path, name: f.name, label: f.rel }));
     const normCk = (p) => String(p || '').replace(/\\/g, '/').toLowerCase();
@@ -1531,12 +1537,32 @@ async function renderProject(box) {
     <option value="simple" ${s.scheduler_preset === 'simple' ? 'selected' : ''}>simple（均匀衰减）</option>
     <option value="karras" ${s.scheduler_preset === 'karras' ? 'selected' : ''}>karras（ρ=7）</option>
     <option value="exponential" ${s.scheduler_preset === 'exponential' ? 'selected' : ''}>exponential（指数）</option>
-    <option value="beta57" ${s.scheduler_preset === 'beta57' ? 'selected' : ''}>beta57（β 0.57/0.57）</option>
+    <option value="beta57" ${s.scheduler_preset === 'beta57' ? 'selected' : ''}>beta57（ComfyUI：α0.5 / β0.7）</option>
     <option value="beta" ${s.scheduler_preset === 'beta' ? 'selected' : ''}>beta（β 0.6/0.6）</option>
+    <option value="h3_progressive_v2" ${s.scheduler_preset === 'h3_progressive_v2' ? 'selected' : ''}>H3 渐进 V2（Cobijada：er_sde / 15 步 / CFG 1）</option>
   </select></div>`);
-  schedPreset.querySelector('select').onchange = (e) => {
+  schedPreset.querySelector('select').onchange = async (e) => {
     s.scheduler_preset = e.target.value;
+    if (e.target.value === 'h3_progressive_v2') {
+      // 这是 Cobijada 精炼 INT8 经 TelaCanvas 实测的配套采样；普通 H3 模型仍使用各自原设置。
+      s.sampler = 'er_sde';
+      s.steps = 15;
+      s.cfg = 1;
+      s.accel_lora = null;
+      s.other_loras = [];
+      // 常见误选：原始 Cobijada 没有 Tela 需要的 200 个 .comfy_quant 标记。
+      // 只在这个明确选择 V2 预设且当前正是原始 Cobijada 时，自动改到兼容副本。
+      if (/Cobijada/i.test(ckSel.value || '') && !/_tela\.safetensors$/i.test(ckSel.value || '')) {
+        const compat = [...ckSel.options].find(o => /Cobijada.*_tela\.safetensors$/i.test(o.value));
+        if (compat) { ckSel.value = compat.value; s.checkpoint_path = compat.value; }
+      }
+    }
     saveProject({ settings: s });
+    if (e.target.value === 'h3_progressive_v2') {
+      toast('已套用 H3 渐进 V2：er_sde / 15 步 / CFG 1，并移除加速与风格 LoRA；主模型请选 Cobijada 的 _tela 兼容副本', 'ok', 8000);
+      await flushSave();
+      await renderProject(document.getElementById('view-project'));
+    }
   };
   mcard.appendChild(schedPreset);
   const schedModeNote = el('<div class="muted" style="margin-top:4px"></div>');
@@ -2268,6 +2294,10 @@ function buildGroupParams(g) {
     params.steps = knots.split(',').length - 1;
     delete params.shift;
   }
+  if (s.scheduler_preset === 'h3_progressive_v2') {
+    params.sampler = 'er_sde';
+    params.cfg = 1;
+  }
   // Snapshot fields that are otherwise only ambient project settings. They
   // are ignored by the Tela payload builder but make old work params readable.
   params.generation_meta = {
@@ -2705,6 +2735,71 @@ function queueBtnText(st0) {
   return `队列${n ? ` (${n})` : ''}${paused}`;
 }
 
+function _namingPreview(prefix, fallback, seq, ext) {
+  const clean = String(prefix || '').trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, '') || fallback;
+  return `${clean}${outputNaming.date || 'YYYY-MM-DD'}-${seq || '01'}${ext}`;
+}
+
+function renderNamingPanel(host) {
+  if (!host) return;
+  host.innerHTML = '';
+  const n = outputNaming || {};
+  const card = el(`<div class="oname-card">
+    <div class="oname-head">
+      <div class="oname-title">🏷️ 输出命名 <span class="oname-sub">新任务按“前缀 + 日期 + 当日编号”自动保存</span></div>
+      <label class="oname-check"><input type="checkbox" id="oname-on" ${n.enabled !== false ? 'checked' : ''}> 启用自动命名</label>
+    </div>
+    <div class="oname-fields">
+      <label>🎬 视频前缀<input id="oname-video" maxlength="40" spellcheck="false" autocomplete="off" value="${escHtml(n.video_prefix || 'H3CSVideo')}"></label>
+      <label>🖼️ 图片前缀<input id="oname-image" maxlength="40" spellcheck="false" autocomplete="off" value="${escHtml(n.image_prefix || 'H3CSImage')}"></label>
+    </div>
+    <div class="oname-foot">
+      <span class="oname-pv">下一个文件：<code id="oname-pv-v"></code><span id="oname-sep" class="oname-sep"> · </span><code id="oname-pv-i"></code></span>
+      <button class="btn small ok" id="oname-save">保存命名</button>
+    </div>
+    <div class="oname-tip">日期和当日编号自动追加，每天从 01 开始、跨任务不重名；不合法文件名字符会被清理。</div>
+  </div>`);
+  host.appendChild(card);
+  const on = card.querySelector('#oname-on');
+  const vin = card.querySelector('#oname-video');
+  const iin = card.querySelector('#oname-image');
+  const vpv = card.querySelector('#oname-pv-v');
+  const ipv = card.querySelector('#oname-pv-i');
+  const sep = card.querySelector('#oname-sep');
+  const sync = () => {
+    vin.disabled = iin.disabled = !on.checked;
+    if (!on.checked) {
+      vpv.textContent = '未启用（沿用原任务编号）'; ipv.textContent = ''; sep.style.display = 'none';
+      return;
+    }
+    sep.style.display = '';
+    vpv.textContent = _namingPreview(vin.value, 'H3CSVideo', n.next?.video, '.mp4');
+    ipv.textContent = _namingPreview(iin.value, 'H3CSImage', n.next?.image, '.png');
+  };
+  on.onchange = sync;
+  vin.oninput = sync;
+  iin.oninput = sync;
+  const save = async () => {
+    const btn = card.querySelector('#oname-save');
+    btn.disabled = true;
+    try {
+      outputNaming = await api.setOutputNaming({
+        enabled: on.checked, video_prefix: vin.value, image_prefix: iin.value,
+      });
+      renderNamingPanel(host);
+      toast(`输出命名已保存：${outputNaming.examples?.video || ''} · ${outputNaming.examples?.image || ''}`, 'ok', 5000);
+    } catch (e) {
+      btn.disabled = false;
+      toast(`保存命名失败: ${e.message}`, 'err', 6000);
+    }
+  };
+  card.querySelector('#oname-save').onclick = save;
+  [vin, iin].forEach(input => input.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); save(); }
+  }));
+  sync();
+}
+
 function renderQueuePanel(box) {
   const pjJobs = jobs.filter(j => !pid || j.params?.project_id === pid);
   const shown = pjJobs.slice(0, 30);
@@ -3084,13 +3179,14 @@ function _schedPresetLabel(key) {
     simple: 'simple（均匀衰减）',
     karras: 'karras（ρ=7）',
     exponential: 'exponential（指数）',
-    beta57: 'beta57（β 0.57/0.57）',
+    beta57: 'beta57（ComfyUI：α0.5 / β0.7）',
     beta: 'beta（β 0.6/0.6）',
+    h3_progressive_v2: 'H3 渐进 V2（15 步 / er_sde / CFG 1）',
   })[key] || key || '未记录';
 }
 function _inferKnotsPreset(knots, steps) {
   if (!knots) return '';
-  for (const key of ['beta57', 'beta', 'simple', 'karras', 'exponential']) {
+  for (const key of ['beta57', 'beta', 'h3_progressive_v2', 'simple', 'karras', 'exponential']) {
     try { if (String(computeKnots(key, steps)) === String(knots).trim()) return key; } catch { /* keep checking */ }
   }
   return '';
@@ -4078,13 +4174,19 @@ async function pollEngine() {
   try { updateEngineBadge(await api.getStatus()); } catch { /* backend down */ }
 }
 
-queueBtn.onclick = () => {
+queueBtn.onclick = async () => {
   queuePanelOpen = true;
   _queueSig = '';   // 每次打开面板强制重建
-  const body = el('<div class="col" style="width:640px"><h3>任务队列</h3><div id="qp-body" class="col"></div></div>');
+  const body = el('<div class="col" style="width:680px;max-width:calc(80vw - 2px)"><h3>任务队列</h3><div id="qp-naming-host" class="col"></div><div id="qp-body" class="col"></div></div>');
   openModal(body);
   const root = document.getElementById('modal-root');
   root.onclick = (e) => { if (e.target === root) { queuePanelOpen = false; closeModal(); } };
+  try {
+    outputNaming = await api.getOutputNaming();
+  } catch (e) {
+    toast(`读取输出命名设置失败: ${e.message}`, 'warn', 5000);
+  }
+  renderNamingPanel(document.getElementById('qp-naming-host'));
   renderQueuePanel(document.getElementById('qp-body'));
 };
 window.__closeQueuePanel = () => { queuePanelOpen = false; closeModal(); };

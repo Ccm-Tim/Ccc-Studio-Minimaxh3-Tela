@@ -365,7 +365,7 @@ function renderSettingsCol(box) {
       <option value="simple" ${st.scheduler_preset === 'simple' ? 'selected' : ''}>simple（均匀衰减）</option>
       <option value="karras" ${st.scheduler_preset === 'karras' ? 'selected' : ''}>karras（ρ=7）</option>
       <option value="exponential" ${st.scheduler_preset === 'exponential' ? 'selected' : ''}>exponential（指数）</option>
-      <option value="beta57" ${st.scheduler_preset === 'beta57' ? 'selected' : ''}>beta57（β 0.57/0.57）</option>
+      <option value="beta57" ${st.scheduler_preset === 'beta57' ? 'selected' : ''}>beta57（ComfyUI：α0.5 / β0.7）</option>
       <option value="beta" ${st.scheduler_preset === 'beta' ? 'selected' : ''}>beta（β 0.6/0.6）</option>
     </select></div>
     <div class="grid2">

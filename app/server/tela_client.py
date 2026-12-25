@@ -159,8 +159,15 @@ def build_render_payload(params: dict) -> dict:
     if params.get("seed") is not None:
         s = params["seed"]
         body["seed"] = int(s) if int(s) > 0 else "random"
+    has_knots = bool(params.get("knots"))
     for k_http, k_in in (("steps", "steps"), ("cfg", "cfg"), ("shift", "shift"),
                          ("sampler", "sampler"), ("audio", "audio")):
+        # Tela parses JSON keys in sorted order; its steps handler clears a
+        # previously supplied knots schedule. knots already determine the step
+        # count, so never send both (otherwise the selected preset is silently
+        # replaced by the serve default shift schedule).
+        if k_in == "steps" and has_knots:
+            continue
         if params.get(k_in) not in (None, ""):
             body[k_http] = params[k_in]
 

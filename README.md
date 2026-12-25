@@ -26,6 +26,7 @@
 2. 双击 `scripts\创建桌面快捷方式.bat` 生成两个本地快捷方式到桌面/根目录；或者直接运行 `scripts\start_webui.bat` 打开调试控制台启动。
 3. 点 **Ccc Studio** 快捷方式打开项目工作台（`/projects.html`）。首次加载模型可能需要几分钟；首次启动不会预占全部显存。
 4. 旧 WebUI 是备用入口，部分旧功能还在整理中，日常推荐用 Ccc Studio 项目工作台。
+5. 若从终端或自动化工具启动/重启后端，建议用 `powershell -ExecutionPolicy Bypass -File scripts\start_backend_independent.ps1`：它通过 Windows WMI 启动同一个官方 launcher，后端父进程为 `WmiPrvSE.exe`，不会随调用者终端或自动化工具退出而被回收。
 
 > 完整包包含的 FFmpeg、Tela 等第三方组件各有自己的许可，见 [NOTICE.md](NOTICE.md)。模型授权请以各模型作者为准。
 
@@ -55,6 +56,8 @@ models/
 
 想复用自己已有的 ComfyUI 模型，可以在设置里填写 ComfyUI 的 models 目录；但请确认文件名、量化和 VAE 配套关系。修改模型配置后先用低分辨率、短帧数试跑。
 
+> **Cobijada H3 Hybrid 兼容副本不在仓库里**：社区版 Cobijada 的 INT8 量化说明只写在 safetensors metadata，Tela 0.5.26 直接加载会报缺 `.comfy_quant`。仅补 200 个量化标记、不改权重的兼容副本和 Tela 用法见 [Hugging Face 模型卡](https://huggingface.co/CCmTim/Cobijada_H3_Hybrid_Uncensored_Tela_INT8)（Gated，需遵守 MiniMax H3 许可的地域与用途条件）。
+
 ## 检查更新
 
 项目根目录新增了双击就能用的更新检查器：
@@ -71,6 +74,9 @@ models/
 ## 主要功能
 
 - **项目卡片墙**：新建、进入、导入/导出项目；项目参数自动保存，也可 Ctrl+S；卡片拖动排序、搜索、创建/更新时间筛选与排序。
+- **调度器 beta57 修正**：`beta57` 现在按 ComfyUI/RES4LYF 的 `beta_scheduler(alpha=0.5, beta=0.7)` 生成（旧版误用对称 Beta(0.57,0.57)，会导致去噪不足、画面发软）。Ccc 直接换算为 Tela `knots`，不经过 ComfyUI 的 `model_sampling` 离散取整；H3 渐进 V2 是独立的 15 步预设，不受影响。
+- **自动输出命名**：新视频/图片默认保存为 `H3CSVideoYYYY-MM-DD-NN.mp4` / `H3CSImageYYYY-MM-DD-NN.png`（如 `H3CSVideo2026-12-25-01.mp4`）。任务队列弹窗顶部可开关自动命名、修改视频/图片前缀并实时预览；编号入队时预占并持久化，每日从 01 开始，并发/重启不重名，旧作品不改名。
+- **Cobijada H3 Hybrid · H3 渐进 V2**：「调度器预设」中的 `H3 渐进 V2（Cobijada：er_sde / 15 步 / CFG 1）` 会套用 er_sde、15 步、CFG 1 并清空加速/风格 LoRA（适合 Cobijada 的 Tela 兼容副本）；初始测试 16 节点 V2 曲线用于该精炼模型，普通模型继续使用各自原设置。
 - **视频生成组**：每组独立提示词、参考素材、画面比例、分辨率、时长/MP、Seed、模型与采样设置；支持组折叠、图钉固定、拖拽排布和宽屏自适应。
 - **参考素材**：图片、视频、音频三类参考；支持点击多选上传，也支持从资源管理器把文件拖到对应区域自动上传（高亮提示、同类/数量校验、拖入外部文件不会让浏览器打开文件）。视频可裁剪选区、限分辨率、决定是否带参考音轨。
 - **提示词素材标签**：`<Picture n>`、`<Video n>`、`<Audio n>` 内联显示素材小预览，可点击插入。
@@ -121,6 +127,8 @@ config.example.json  示例配置（真实 config.json 不入库）
 
 - [sfumato-ai/tela](https://github.com/sfumato-ai/tela)：C++/CUDA 推理引擎，许可见上游仓库和完整包内许可证。
 - [panxxpan/Tela-H3-Studio](https://github.com/panxxpan/Tela-H3-Studio)、[ComfyUI-Mie-Tela](https://github.com/MieMieeeee/ComfyUI-Mie-Tela)：设计与功能参考。
+- [fufay/tela-canvas](https://github.com/fufay/tela-canvas)：0.0.7 的 Cobijada 兼容说明与 H3 渐进采样参考（MIT）。
+- [Winnougan/Cobijada_Minimax-H3_Hybrid_Pruned_ComfyUI](https://huggingface.co/Winnougan/Cobijada_Minimax-H3_Hybrid_Pruned_ComfyUI)：Cobijada 合并与量化；底模 MiniMax H3 及其社区许可归原权利人，详见 [NOTICE.md](NOTICE.md)。
 - 其它第三方组件及使用声明见 [NOTICE.md](NOTICE.md)。
 
 > **再次提醒：这是个人测试用的实验性半成品，仅供学习交流，项目仍在持续开发完善。** 欢迎感兴趣的朋友尝鲜和反馈，但请自行评估风险并保存好自己的模型、项目和数据。

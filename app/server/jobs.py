@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import config, engine, ffmpeg_ops, tela_client
+from . import config, engine, ffmpeg_ops, output_names, tela_client
 
 _JOBS: dict[str, dict] = {}
 _ORDER: list[str] = []
@@ -145,13 +145,15 @@ def create_job(jtype: str, title: str, params: dict) -> dict:
         Path(custom).mkdir(parents=True, exist_ok=True)
         out_dir = Path(custom)
     ext = ".png" if jtype == "image" else ".mp4"
+    named_target = output_names.allocate(jtype, out_dir)
+    target = named_target if named_target is not None else out_dir / f"{jid}{ext}"
     job = {
         "id": jid, "type": jtype, "title": title,
         "status": "queued", "stage": "", "progress": 0.0,
         "params": params, "engine_job_id": "", "output_path": "",
         "error": "", "created_at": time.time(),
         "started_at": 0.0, "ended_at": 0.0,
-        "target": str(out_dir / f"{jid}{ext}"),
+        "target": str(target),
     }
     with _lock:
         _JOBS[jid] = job
