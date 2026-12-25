@@ -1,7 +1,7 @@
 // 🎬 项目视频工作台 — 项目卡片墙 → 项目内页（生成 + 排序 + 剪辑 + 合并输出）
 import { api } from './api.js?v=11';
 import { el, toast, openModal, closeModal, framesToSeconds, secondsToFrames, snapFrames, mediaUrl,
-         wireRefDrag, pushUploadingRef, finishUploadingRef, computeKnots } from './components.js?v=6';
+         wireRefDrag, pushUploadingRef, finishUploadingRef, computeKnots } from './components.js?v=7';
 import { createPromptEditor, refreshPromptEditor, insertPromptAsset, syncPromptEditor } from './components/prompt_editor.js?v=1';
 import { initUiPrefs, registerUiPrefsExtension } from './ui_prefs.js?v=5';
 import { initTips } from './tooltip.js?v=1';
@@ -1535,6 +1535,7 @@ async function renderProject(box) {
   const schedPreset = el(`<div><label>调度器预设（覆盖 shift，等效 ComfyUI 调度器）</label><select id="pj-schedp">
     <option value="">默认（shift 曲线）</option>
     <option value="simple" ${s.scheduler_preset === 'simple' ? 'selected' : ''}>simple（均匀衰减）</option>
+    <option value="simple_shift6" ${s.scheduler_preset === 'simple_shift6' ? 'selected' : ''}>Simple Shift6（shift=6；8 步=朋友曲线）</option>
     <option value="karras" ${s.scheduler_preset === 'karras' ? 'selected' : ''}>karras（ρ=7）</option>
     <option value="exponential" ${s.scheduler_preset === 'exponential' ? 'selected' : ''}>exponential（指数）</option>
     <option value="beta57" ${s.scheduler_preset === 'beta57' ? 'selected' : ''}>beta57（ComfyUI：α0.5 / β0.7）</option>
@@ -1543,6 +1544,7 @@ async function renderProject(box) {
   </select></div>`);
   schedPreset.querySelector('select').onchange = async (e) => {
     s.scheduler_preset = e.target.value;
+    if (e.target.value === 'simple_shift6') s.steps = 8;
     if (e.target.value === 'h3_progressive_v2') {
       // 这是 Cobijada 精炼 INT8 经 TelaCanvas 实测的配套采样；普通 H3 模型仍使用各自原设置。
       s.sampler = 'er_sde';
@@ -1563,21 +1565,66 @@ async function renderProject(box) {
       await flushSave();
       await renderProject(document.getElementById('view-project'));
     }
+    if (e.target.value === 'simple_shift6') {
+      toast('已套用 Simple Shift6：steps 已设为 8，8 步曲线与朋友那条完全一致；采样器、CFG 和 LoRA 未改动。改 steps 后曲线会按 shift=6 重新计算。', 'ok', 9000);
+      await flushSave();
+      await renderProject(document.getElementById('view-project'));
+    }
   };
   mcard.appendChild(schedPreset);
   const schedModeNote = el('<div class="muted" style="margin-top:4px"></div>');
   mcard.appendChild(schedModeNote);
+  const customKnotsWrap = el(`<div style="margin-top:10px">
+    <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+      <input type="checkbox" id="pj-knots-en" ${s.custom_knots_enabled ? 'checked' : ''}>
+      <span><b>自定义采样曲线</b>（Sigma / knots；勾选后覆盖上方调度器预设）</span>
+    </label>
+    <input type="text" id="pj-knots" style="width:100%;margin-top:4px" value="${escHtml(s.custom_knots || '')}" placeholder="例如 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0">
+    <div class="muted" id="pj-knots-help" style="margin-top:4px"></div>
+  </div>`);
+  mcard.appendChild(customKnotsWrap);
+  const knotsEn = customKnotsWrap.querySelector('#pj-knots-en');
+  const knotsInput = customKnotsWrap.querySelector('#pj-knots');
+  const knotsHelp = customKnotsWrap.querySelector('#pj-knots-help');
+  const KNOTS_HELP = '逗号分隔的 sigma 序列（就是 Tela 的 knots）；值域 0–1、严格递减、末尾为 0，点数−1 就是步数。';
   function updateSchedModeNote() {
     const preset = schedPreset.querySelector('select').value;
+    const customOn = !!s.custom_knots_enabled;
     const shift = sched.querySelector('select').value;
     const shiftText = SCHED_OPTS.find(o => o.v === shift)?.t || shift;
-    sched.style.opacity = preset ? '.55' : '';
-    sched.title = preset ? '当前被调度器预设覆盖，不参与采样。把调度器预设改回「默认（shift 曲线）」后此选项才生效。' : '';
-    schedModeNote.style.color = preset ? 'var(--warn)' : '';
+    schedPreset.querySelector('select').disabled = customOn;
+    sched.querySelector('select').disabled = customOn;
+    sched.style.opacity = (preset || customOn) ? '.55' : '';
+    sched.title = customOn ? '已勾选自定义采样曲线，当前被覆盖。' : preset ? '当前被调度器预设覆盖，不参与采样。把调度器预设改回「默认（shift 曲线）」后此选项才生效。' : '';
+    schedModeNote.style.color = (preset || customOn) ? 'var(--warn)' : '';
+    if (customOn) {
+      const ck = _parseCustomKnots(s.custom_knots);
+      schedModeNote.textContent = ck.ok
+        ? `当前生效：自定义采样曲线（${ck.steps} 步）→ 提交 knots sigma 序列；上方调度器预设与 Shift 均被忽略。`
+        : `已勾选自定义采样曲线，但当前无效：${ck.error}。修正前无法提交；取消勾选则使用上面的调度器预设。`;
+      knotsHelp.textContent = `已启用：${KNOTS_HELP}`;
+      return;
+    }
     schedModeNote.textContent = preset
       ? `当前生效：调度器预设 ${_schedPresetLabel(preset)} → 生成 knots sigma 序列；上方 shift 预设「${shiftText}」被覆盖，本次不生效。`
       : `当前生效：shift 预设「${shiftText}」→ 提交 shift=${shift}。`;
+    knotsHelp.textContent = `未启用：留空且不勾选时使用上方调度器预设。${KNOTS_HELP}`;
   }
+  knotsEn.onchange = () => {
+    s.custom_knots_enabled = knotsEn.checked;
+    if (knotsEn.checked && !String(s.custom_knots || '').trim()) {
+      // Convenience: start editing from the currently selected preset's curve.
+      const auto = computeKnots(s.scheduler_preset, s.steps || 6);
+      if (auto) { s.custom_knots = auto; knotsInput.value = auto; }
+    }
+    saveProject({ settings: s });
+    updateSchedModeNote();
+  };
+  knotsInput.onchange = () => {
+    s.custom_knots = knotsInput.value.trim();
+    saveProject({ settings: s });
+    updateSchedModeNote();
+  };
   sched.querySelector('select').addEventListener('change', updateSchedModeNote);
   schedPreset.querySelector('select').addEventListener('change', updateSchedModeNote);
   updateSchedModeNote();
@@ -1589,7 +1636,7 @@ async function renderProject(box) {
   const steps = el('<div><label>steps</label><input type="number" id="pj-steps" value="' + (s.steps || 4) + '"></div>');
   g2.appendChild(steps);
   mcard.appendChild(g2);
-  mcard.appendChild(el(`<div class="muted" style="margin-top:6px">调度即 tela 的 shift 参数；tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。修改模型组合后点"应用模型设置"重启引擎生效。</div>`));
+  mcard.appendChild(el(`<div class="muted" style="margin-top:6px">调度即 tela 的 shift 参数；tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。勾选「自定义采样曲线」后改用你填写的 sigma 序列，调度器预设与 Shift 均不生效。修改模型组合后点"应用模型设置"重启引擎生效。</div>`));
   const applyM = el('<button class="btn warn" style="margin-top:8px">应用模型设置</button>');
   applyM.onclick = async () => {
     s.scheduler = sched.querySelector('select').value;
@@ -2239,8 +2286,33 @@ function renderGroupRefs(g, wrap) {
 }
 
 // 组校验：返回错误文案或 null
+function _parseCustomKnots(raw) {
+  const text = String(raw ?? '').trim().replace(/[，\s]+/g, ',');
+  if (!text) return { ok: false, error: '请输入 sigma 序列' };
+  const parts = text.split(',').filter(x => x !== '');
+  if (parts.length < 2) return { ok: false, error: '至少要有两个值（首值到 0）' };
+  if (parts.length > 91) return { ok: false, error: '最多 90 步（91 个值）' };
+  const vals = [];
+  for (let i = 0; i < parts.length; i++) {
+    const v = Number(parts[i]);
+    if (!Number.isFinite(v)) return { ok: false, error: `第 ${i + 1} 个值不是数字` };
+    if (v < 0 || v > 1) return { ok: false, error: `第 ${i + 1} 个值不在 0–1 范围内` };
+    vals.push(v);
+  }
+  for (let i = 0; i < vals.length - 1; i++) {
+    if (vals[i] <= vals[i + 1]) return { ok: false, error: 'sigma 必须严格递减' };
+  }
+  if (vals[vals.length - 1] !== 0) return { ok: false, error: '最后一个 sigma 必须是 0' };
+  return { ok: true, vals, csv: vals.join(','), steps: vals.length - 1 };
+}
+
 function groupParamError(g) {
   if (!g.prompt || !g.prompt.trim()) return '请先写提示词';
+  const s = st();
+  if (s.custom_knots_enabled) {
+    const ck = _parseCustomKnots(s.custom_knots);
+    if (!ck.ok) return `自定义采样曲线无效：${ck.error}`;
+  }
   const pinsUsed = (g.pins || []).filter(p => p.path);
   if (pinsUsed.length) {
     if ((g.frames || 73) < 5) return '使用锚定图需帧数 ≥ 5';
@@ -2287,14 +2359,22 @@ function buildGroupParams(g) {
     params.relay_source = g.relay_video?.path || '';
   }
   if (refs.length) params.refs = refs;
-  // 调度器预设：换算成等效 knots sigma 序列（knots 定义步数=steps，shift 让位）
-  const knots = computeKnots(s.scheduler_preset, s.steps || 6);
+  // 调度来源：勾选自定义曲线时完全覆盖调度器预设与 shift；否则由预设换算。
+  const useCustomKnots = !!s.custom_knots_enabled;
+  let knots = null;
+  if (useCustomKnots) {
+    const ck = _parseCustomKnots(s.custom_knots);
+    if (!ck.ok) throw new Error(`自定义采样曲线无效：${ck.error}`);
+    knots = ck.csv;
+  } else {
+    knots = computeKnots(s.scheduler_preset, s.steps || 6);
+  }
   if (knots) {
     params.knots = knots;
     params.steps = knots.split(',').length - 1;
     delete params.shift;
   }
-  if (s.scheduler_preset === 'h3_progressive_v2') {
+  if (!useCustomKnots && s.scheduler_preset === 'h3_progressive_v2') {
     params.sampler = 'er_sde';
     params.cfg = 1;
   }
@@ -2304,7 +2384,8 @@ function buildGroupParams(g) {
     ratio: g.ratio || '',
     fps: 24,
     scheduler: s.scheduler || '',
-    scheduler_preset: s.scheduler_preset || '',
+    scheduler_preset: useCustomKnots ? 'custom_knots' : (s.scheduler_preset || ''),
+    custom_knots: useCustomKnots,
     cfg: s.cfg ?? null,
     accel_lora: s.accel_lora || null,
     other_loras: s.other_loras || [],
@@ -3177,16 +3258,18 @@ function _workKindLabel(item, job) {
 function _schedPresetLabel(key) {
   return ({
     simple: 'simple（均匀衰减）',
+    simple_shift6: 'Simple Shift6（shift=6）',
     karras: 'karras（ρ=7）',
     exponential: 'exponential（指数）',
     beta57: 'beta57（ComfyUI：α0.5 / β0.7）',
     beta: 'beta（β 0.6/0.6）',
     h3_progressive_v2: 'H3 渐进 V2（15 步 / er_sde / CFG 1）',
+    custom_knots: '自定义采样曲线',
   })[key] || key || '未记录';
 }
 function _inferKnotsPreset(knots, steps) {
   if (!knots) return '';
-  for (const key of ['beta57', 'beta', 'h3_progressive_v2', 'simple', 'karras', 'exponential']) {
+  for (const key of ['simple_shift6', 'beta57', 'beta', 'h3_progressive_v2', 'simple', 'karras', 'exponential']) {
     try { if (String(computeKnots(key, steps)) === String(knots).trim()) return key; } catch { /* keep checking */ }
   }
   return '';
@@ -3234,7 +3317,11 @@ function _workParamsText(item, job, info) {
       const inferredPreset = p.knots ? _inferKnotsPreset(p.knots, p.steps) : '';
       const preset = gm.scheduler_preset || inferredPreset;
       const shiftLabel = SCHED_OPTS.find(o => o.v === gm.scheduler)?.t || gm.scheduler || '';
-      if (preset) {
+      if (preset === 'custom_knots') {
+        lines.push('调度器预设：未使用（已启用自定义采样曲线）');
+        lines.push(`自定义采样曲线（sigma 序列）：${p.knots}`);
+        if (gm.scheduler) lines.push(`Shift 预设：${shiftLabel}（本次被自定义采样曲线覆盖，未使用）`);
+      } else if (preset) {
         lines.push(`调度器预设：${_schedPresetLabel(preset)}${gm.scheduler_preset ? '' : '（由 knots 识别）'}`);
         if (gm.scheduler) lines.push(`Shift 预设：${shiftLabel}（已被调度器预设覆盖，本次未使用）`);
         else lines.push('Shift 预设：本次已被调度器预设覆盖，未用于采样（旧任务未单独保存被覆盖的 Shift 值）');

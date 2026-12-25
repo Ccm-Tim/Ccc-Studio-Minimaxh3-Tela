@@ -149,10 +149,21 @@ export function computeKnots(preset, steps) {
     return '1,0.99,0.975,0.95,0.915,0.87,0.81,0.735,0.645,0.545,0.435,0.325,0.22,0.13,0.055,0';
   }
   const n = Math.max(2, Math.min(90, parseInt(steps) || 6));
-  const r4 = (v) => +v.toFixed(4);
+  let roundDigits = 4;
+  const r4 = (v) => +v.toFixed(roundDigits);
   const arr = [];
   if (preset === 'simple') {
     for (let i = 0; i <= n; i++) arr.push(r4(1 - i / n));
+  } else if (preset === 'simple_shift6') {
+    // simple flow schedule with video shift=6: 6t/(1+5t), t=1-i/n.
+    // For n=8 this is exactly the shared 8-step curve (rounded to 6 digits).
+    roundDigits = 6;
+    const shift = 6;
+    for (let i = 0; i < n; i++) {
+      const t = (n - i) / n;
+      arr.push(r4(shift * t / (1 + (shift - 1) * t)));
+    }
+    arr.push(0);
   } else if (preset === 'karras') {
     const rho = 7, smin = 0.001, smax = 1;
     for (let i = 0; i < n; i++) {

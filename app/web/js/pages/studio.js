@@ -434,6 +434,7 @@ export async function render(page) {
     <div><label>调度器预设（换算成等效 knots，覆盖 shift）</label><select id="st-schedp">
       <option value="">默认（shift 曲线）</option>
       <option value="simple" ${state.sched_preset === 'simple' ? 'selected' : ''}>simple（均匀衰减）</option>
+      <option value="simple_shift6" ${state.sched_preset === 'simple_shift6' ? 'selected' : ''}>Simple Shift6（shift=6）</option>
       <option value="karras" ${state.sched_preset === 'karras' ? 'selected' : ''}>karras（ρ=7）</option>
       <option value="exponential" ${state.sched_preset === 'exponential' ? 'selected' : ''}>exponential（指数）</option>
       <option value="beta57" ${state.sched_preset === 'beta57' ? 'selected' : ''}>beta57（ComfyUI：α0.5 / β0.7）</option>
@@ -459,7 +460,15 @@ export async function render(page) {
     <div><label>自定义分辨率覆盖（如 832x1216，留空=用上方预设）</label><input id="st-customsize" placeholder="WxH" value="${state.customSize}"></div>
   </div></details>`);
   adv.querySelector('#st-sampler').onchange = (e) => { state.sampler = e.target.value; };
-  adv.querySelector('#st-schedp').onchange = (e) => { state.sched_preset = e.target.value; scheduleDraft(); };
+  adv.querySelector('#st-schedp').onchange = (e) => {
+    state.sched_preset = e.target.value;
+    if (e.target.value === 'simple_shift6') {
+      state.steps = 8;
+      const si = adv.querySelector('#st-steps');
+      if (si) si.value = 8;
+    }
+    scheduleDraft();
+  };
   adv.querySelector('#st-steps').onchange = (e) => { state.steps = parseInt(e.target.value) || 4; };
   adv.querySelector('#st-cfg').onchange = (e) => { state.cfg = parseFloat(e.target.value) || 1.0; };
   adv.querySelector('#st-shift').onchange = (e) => { state.shift = e.target.value.trim() || '12/3'; };
