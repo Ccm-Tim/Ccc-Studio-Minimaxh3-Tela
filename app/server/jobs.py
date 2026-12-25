@@ -27,6 +27,7 @@ _paused: bool = False                # queue pause: stop pulling next job (runni
 _auto_free: bool = True              # park VRAM after each completed job
 _subs: dict[str, list] = {}          # job_id -> [callable(event_dict)]
 _global_subs: list = []
+_chain_children: dict[str, str] = {}  # chain job id -> its active render child
 
 
 def is_paused() -> bool:
@@ -168,6 +169,7 @@ def create_job(jtype: str, title: str, params: dict) -> dict:
 def cancel_job(job_id: str) -> dict:
     with _lock:
         job = _JOBS.get(job_id)
+        child_id = _chain_children.get(job_id) if job and job.get("type") == "chain" else None
     if not job:
         return {"ok": False, "error": "no such job"}
     if job["status"] in ("done", "failed", "cancelled"):
@@ -176,6 +178,10 @@ def cancel_job(job_id: str) -> dict:
     if job.get("engine_job_id"):
         tela_client.delete_job(job["engine_job_id"])
     _update(job_id, status="cancelled", stage="cancelled by user", ended_at=time.time())
+    if child_id:
+        # A chain runs its current render child in the same worker thread.
+        # Cancelling only the parent would leave that child burning GPU time.
+        cancel_job(child_id)
     return {"ok": True}
 
 
@@ -298,9 +304,21 @@ def _worker_loop() -> None:
                 except Exception:
                     pass
         except Exception as exc:
-            _update(jid, status="failed", error=str(exc)[:1500], ended_at=time.time())
+            with _lock:
+                cur = _JOBS.get(jid) or {}
+                was_cancelled = jid in _cancel_flags or cur.get("status") == "cancelled"
+                ended_at = cur.get("ended_at")
+            if was_cancelled:
+                # Rendering can surface an exception after the user already
+                # cancelled the job. Preserve "cancelled" instead of turning
+                # an intentional stop into a misleading "render failed".
+                _update(jid, status="cancelled", error="", ended_at=ended_at or time.time())
+            else:
+                _update(jid, status="failed", error=str(exc)[:1500], ended_at=time.time())
         finally:
             _cancel_flags.discard(jid)
+            with _lock:
+                _chain_children.pop(jid, None)
 
 
 def _cancelled(jid: str) -> bool:
@@ -830,6 +848,8 @@ def _run_chain(job: dict) -> None:
         # 创建真实的 render 子任务记录并就地执行（子任务状态完整可见）
         child = create_job("render", step.get("title") or f"链·{name}", gp)
         child = get_job(child["id"])
+        with _lock:
+            _chain_children[jid] = child["id"]
         # 子任务绕过了 _run_job 包装器：running 状态与 started_at 必须在这里补上，
         # 否则状态卡"排队中"、生成耗时也显示不出来
         _update(child["id"], status="running", stage="starting", started_at=time.time())
@@ -849,7 +869,12 @@ def _run_chain(job: dict) -> None:
                 raise
         child = get_job(child["id"])
         if not child or child.get("status") != "done":
-            err = (child or {}).get("error", "")
+            if _cancelled(jid) or (child or {}).get("status") == "cancelled":
+                # Cancellation is not a render failure. Keep the chain in the
+                # cancelled state (and never show an empty "渲染失败：" line).
+                _update(jid, status="cancelled", stage="cancelled by user", error="", ended_at=time.time())
+                return
+            err = (child or {}).get("error") or (child or {}).get("stage") or "子任务已中断"
             raise RuntimeError(f"第 {i + 1} 组（{name}）渲染失败：{str(err)[:300]}")
         prev_path = child.get("output_path") or ""
         # 组间缓冲：稳定模式在 render 完成时已停掉 serve，归还宿主权重堆；
@@ -871,6 +896,8 @@ def _run_chain(job: dict) -> None:
                 if _cancelled(jid):
                     return
                 time.sleep(1.0)
+    with _lock:
+        _chain_children.pop(jid, None)
     _update(jid, status="done", stage=f"{total} 组全部完成", progress=1.0,
             ended_at=time.time())
 
