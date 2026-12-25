@@ -56,7 +56,7 @@ models/
 
 想复用自己已有的 ComfyUI 模型，可以在设置里填写 ComfyUI 的 models 目录；但请确认文件名、量化和 VAE 配套关系。修改模型配置后先用低分辨率、短帧数试跑。
 
-> **Cobijada H3 Hybrid 兼容副本不在仓库里**：社区版 Cobijada 的 INT8 量化说明只写在 safetensors metadata，Tela 0.5.26 直接加载会报缺 `.comfy_quant`。仅补 200 个量化标记、不改权重的兼容副本和 Tela 用法见 [Hugging Face 模型卡](https://huggingface.co/CCmTim/Cobijada_H3_Hybrid_Uncensored_Tela_INT8)（Gated，需遵守 MiniMax H3 许可的地域与用途条件）。
+> **Cobijada H3 Hybrid 兼容副本不在仓库里**：社区版 Cobijada 的 INT8 量化说明只写在 safetensors metadata，Tela 0.5.26 直接加载会报缺 `.comfy_quant`。仅补 200 个量化标记、不改权重的兼容副本和 Tela 用法见 [Hugging Face 模型卡](https://huggingface.co/CCmTim/Cobijada_H3_Hybrid_Uncensored_Tela_INT8)（公开直下，需遵守 MiniMax H3 许可的地域与用途条件）。
 
 ## 检查更新
 
