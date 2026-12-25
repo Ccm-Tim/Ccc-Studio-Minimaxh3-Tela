@@ -1590,6 +1590,7 @@ async function renderProject(box) {
   function updateSchedModeNote() {
     const preset = schedPreset.querySelector('select').value;
     const customOn = !!s.custom_knots_enabled;
+    const fixedV2 = !customOn && preset === 'h3_progressive_v2';
     const shift = sched.querySelector('select').value;
     const shiftText = SCHED_OPTS.find(o => o.v === shift)?.t || shift;
     schedPreset.querySelector('select').disabled = customOn;
@@ -1597,10 +1598,13 @@ async function renderProject(box) {
     sched.style.opacity = (preset || customOn) ? '.55' : '';
     sched.title = customOn ? '已勾选自定义采样曲线，当前被覆盖。' : preset ? '当前被调度器预设覆盖，不参与采样。把调度器预设改回「默认（shift 曲线）」后此选项才生效。' : '';
     schedModeNote.style.color = (preset || customOn) ? 'var(--warn)' : '';
-    const stepInput = document.getElementById('pj-steps');
+    // mcard is not attached to document yet while renderProject builds it.
+    // Use the element reference so V2 also locks Steps on initial render.
+    const stepInput = steps.querySelector('input');
     if (stepInput) {
-      stepInput.disabled = customOn;
-      stepInput.title = customOn ? '已勾选自定义采样曲线：步数 = sigma 值个数 − 1，这里不参与提交。' : '';
+      stepInput.disabled = customOn || fixedV2;
+      stepInput.title = customOn ? '已勾选自定义采样曲线：步数 = sigma 值个数 − 1，这里不参与提交。'
+        : fixedV2 ? 'H3 渐进 V2 是固定 15 步曲线，Steps 这里不参与提交。' : '';
     }
     if (customOn) {
       const ck = _parseCustomKnots(s.custom_knots);
@@ -1611,8 +1615,10 @@ async function renderProject(box) {
       knotsHelp.textContent = `已启用：${KNOTS_HELP}`;
       return;
     }
+    if (fixedV2 && stepInput) stepInput.value = 15;
     schedModeNote.textContent = preset
       ? `当前生效：调度器预设 ${_schedPresetLabel(preset)} → 生成 knots sigma 序列；上方 shift 预设「${shiftText}」被覆盖，本次不生效。`
+        + (fixedV2 ? ' Steps 已锁定为 15（手动修改无效）。' : '')
       : `当前生效：shift 预设「${shiftText}」→ 提交 shift=${shift}。`;
     knotsHelp.textContent = `未启用：留空且不勾选时使用上方调度器预设。${KNOTS_HELP}`;
   }
@@ -1624,7 +1630,7 @@ async function renderProject(box) {
       if (auto) { s.custom_knots = auto; knotsInput.value = auto; }
     }
     if (!knotsEn.checked) {
-      const si = document.getElementById('pj-steps');
+      const si = steps.querySelector('input');
       if (si) si.value = s.steps || 4;
     }
     saveProject({ settings: s });
@@ -1646,7 +1652,7 @@ async function renderProject(box) {
   g2.appendChild(steps);
   mcard.appendChild(g2);
   updateSchedModeNote();
-  mcard.appendChild(el(`<div class="muted" style="margin-top:6px">调度即 tela 的 shift 参数；tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。勾选「自定义采样曲线」后改用你填写的 sigma 序列，调度器预设与 Shift 均不生效。修改模型/LoRA 组合后可点「应用模型设置」：组合未变只保存不重启；有任务运行时不会重启，任务结束后下一次生成会自动切换。</div>`));
+  mcard.appendChild(el(`<div class="muted" style="margin-top:6px">调度即 tela 的 shift 参数；tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。选中 H3 渐进 V2 时 Steps 会锁定为 15；勾选「自定义采样曲线」后改用你填写的 sigma 序列，调度器预设与 Shift 均不生效。修改模型/LoRA 组合后可点「应用模型设置」：组合未变只保存不重启；有任务运行时不会重启，任务结束后下一次生成会自动切换。</div>`));
   const applyM = el('<button class="btn warn" style="margin-top:8px">应用模型设置</button>');
   applyM.onclick = async () => {
     s.scheduler = sched.querySelector('select').value;
