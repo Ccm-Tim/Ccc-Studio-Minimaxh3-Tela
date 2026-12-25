@@ -1644,16 +1644,18 @@ async function renderProject(box) {
     ${SAMPLERS.map(v => `<option ${s.sampler === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>`);
   const cfgField = el(`<div><label>CFG</label><input type="number" step="0.1" min="0" id="pj-cfg" value="${Number.isFinite(Number(s.cfg)) ? Number(s.cfg) : 1}" title="提示词引导强度；1.0 常用，&gt;1 需要负向词，数值过高可能过饱和/损坏画面"></div>`);
   const shiftField = el(`<div style="grid-column:1/-1"><label>Shift（视/音）</label>
-    <select id="pj-shift-common" title="选择常用 Shift 预设" style="width:100%">
-      <option value="">常用预设…</option>
-      ${SCHED_OPTS.map(o => `<option value="${o.v}">${o.t}</option>`).join('')}
-    </select>
-    <input id="pj-shift" value="${escHtml(s.scheduler || '12/3')}" placeholder="也可直接填，例如 8/2" autocomplete="off" title="视频/音频双时钟；仅在调度器预设为默认且未勾选自定义曲线时生效" style="width:100%;margin-top:6px">
+    <div class="pj-shift-row">
+      <select id="pj-shift-common" title="选择常用 Shift 预设" aria-label="Shift 常用预设">
+        <option value="">常用预设…</option>
+        ${SCHED_OPTS.map(o => `<option value="${o.v}">${o.t}</option>`).join('')}
+      </select>
+      <input id="pj-shift" value="${escHtml(s.scheduler || '12/3')}" placeholder="自定义，例如 8/2" autocomplete="off" aria-label="Shift 自定义值" title="视频/音频双时钟；仅在调度器预设为默认且未勾选自定义曲线时生效">
+    </div>
   </div>`);
   const shiftInput = shiftField.querySelector('#pj-shift');
   const shiftCommon = shiftField.querySelector('#pj-shift-common');
   shiftCommon.value = SCHED_OPTS.some(o => o.v === shiftInput.value.trim()) ? shiftInput.value.trim() : '';
-  const g2 = el('<div class="grid2" style="margin-top:8px"></div>');
+  const g2 = el('<div class="pj-param-grid" style="margin-top:8px"></div>');
   g2.appendChild(samp);
   const steps = el('<div><label>steps</label><input type="number" id="pj-steps" value="' + (s.steps || 4) + '"></div>');
   g2.appendChild(steps);
@@ -1671,7 +1673,34 @@ async function renderProject(box) {
     shiftInput.dispatchEvent(new Event('change', { bubbles: true }));
   });
   updateSchedModeNote();
-  mcard.appendChild(el(`<div class="muted pj-param-help"><b>这几个是什么？</b><br><b>采样器</b> = 每步去噪的走法；<b>步数</b> = 迭代多少次（少一点更快）；<b>CFG</b> = 提示词引导强度（1.0 常用，&gt;1 需要负向词）；<b>Shift</b> = 视频/音频的时间分配（常用 12/3 标准、6/3 轻快、15/3 平滑、17/3 电影感，也可直接填其它值）。不懂就保持默认。<br><span style="display:block;margin-top:5px">调度即 Tela 的 shift 参数；Tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。选中 H3 渐进 V2 时 Steps 会锁定为 15；勾选「自定义采样曲线」后改用你填写的 sigma 序列，调度器预设与 Shift 均不生效。</span></div>`));
+  const help = el(`<details class="pj-help" open>
+    <summary>怎么设置？</summary>
+    <div class="pj-help-body">
+      <div class="pj-help-lead">按模型 / 加速 LoRA 选一套，别混用两套加速 LoRA；改完点「应用模型设置」。</div>
+      <div class="pj-recipes">
+        <div class="pj-recipe">
+          <div class="pj-recipe-name">Tela 默认 · Pika H3 Flex</div>
+          <div>K采样器 <b>lcm</b> · steps <b>6</b> · CFG <b>1.0</b></div>
+          <div>调度：Pika 专用曲线（不用 Shift）</div>
+        </div>
+        <div class="pj-recipe">
+          <div class="pj-recipe-name">DMAD 8-step</div>
+          <div>K采样器 <b>lcm</b> · steps <b>8</b> · CFG <b>1.0</b></div>
+          <div>Shift <b>12/2</b> · 调度 <b>simple</b></div>
+        </div>
+        <div class="pj-recipe">
+          <div class="pj-recipe-name">LightX2V Turbo · Ref2VA v1.0 768p</div>
+          <div>K采样器 <b>euler</b> · steps <b>8</b> · CFG <b>1.0</b></div>
+          <div>Shift <b>6/3</b> · 调度 <b>simple</b></div>
+        </div>
+      </div>
+      <div class="pj-help-params"><b>参数：</b>采样器 = 每步去噪走法；步数 = 迭代次数；CFG = 提示词引导强度（1.0 常用，&gt;1 需要负向词）；Shift = 视频/音频的时间分配。</div>
+      <div class="pj-help-note">本页选了调度器预设或自定义 Sigma 时会覆盖 Shift；H3 渐进 V2 固定 15 步（Cobijada 专用，不要套给以上加速 LoRA）。</div>
+    </div>
+  </details>`);
+  mcard.appendChild(help);
+  if (localStorage.getItem('cccPjHelpClosed') === '1') help.open = false;
+  help.addEventListener('toggle', () => localStorage.setItem('cccPjHelpClosed', help.open ? '0' : '1'));
   const applyM = el('<button class="btn warn" style="margin-top:8px">应用模型设置</button>');
   applyM.onclick = async () => {
     s.scheduler = shiftInput.value.trim() || '12/3';
