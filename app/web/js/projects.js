@@ -1,5 +1,5 @@
 // 🎬 项目视频工作台 — 项目卡片墙 → 项目内页（生成 + 排序 + 剪辑 + 合并输出）
-import { api } from './api.js?v=11';
+import { api } from './api.js?v=12';
 import { el, toast, openModal, closeModal, framesToSeconds, secondsToFrames, snapFrames, mediaUrl,
          wireRefDrag, pushUploadingRef, finishUploadingRef, computeKnots } from './components.js?v=7';
 import { createPromptEditor, refreshPromptEditor, insertPromptAsset, syncPromptEditor } from './components/prompt_editor.js?v=1';
@@ -1646,7 +1646,7 @@ async function renderProject(box) {
   g2.appendChild(steps);
   mcard.appendChild(g2);
   updateSchedModeNote();
-  mcard.appendChild(el(`<div class="muted" style="margin-top:6px">调度即 tela 的 shift 参数；tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。勾选「自定义采样曲线」后改用你填写的 sigma 序列，调度器预设与 Shift 均不生效。修改模型组合后点"应用模型设置"重启引擎生效。</div>`));
+  mcard.appendChild(el(`<div class="muted" style="margin-top:6px">调度即 tela 的 shift 参数；tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。勾选「自定义采样曲线」后改用你填写的 sigma 序列，调度器预设与 Shift 均不生效。修改模型/LoRA 组合后可点「应用模型设置」：组合未变只保存不重启；有任务运行时不会重启，任务结束后下一次生成会自动切换。</div>`));
   const applyM = el('<button class="btn warn" style="margin-top:8px">应用模型设置</button>');
   applyM.onclick = async () => {
     s.scheduler = sched.querySelector('select').value;
@@ -1673,6 +1673,26 @@ async function renderProject(box) {
     if (s.accel_lora) launchLoras.push(s.accel_lora);
     for (const l of s.other_loras) launchLoras.push(l);
     const summary = launchLoras.map(l => `${l.path.split('/').pop()}@${l.strength}`).join(', ');
+    // 采样器/steps/调度器等是每个 job 的请求参数，不需要重启引擎；只有
+    // checkpoint/LoRA 组合变化才值得预加载。已有任务运行时绝不重启，否则会
+    // 打断正在生成的片段；下一任务开始前 _ensure_profile 会自动切换。
+    const normPath = (p) => String(p || '').replace(/\\/g, '/');
+    const targetSig = normPath(s.checkpoint_path) + '|' + launchLoras.map(l =>
+      `${normPath(l.path)}:${l.strength ?? 1}`).join('|');
+    let active = false;
+    try {
+      active = (await api.jobs()).some(j => ['queued', 'running', 'postprocess'].includes(j.status));
+    } catch { /* best effort: an uncertain state falls through to the active guard below */ }
+    let curProfile = null;
+    try { curProfile = await api.engineProfile(); } catch { /* engine may be offline */ }
+    if (curProfile?.sig && curProfile.sig === targetSig) {
+      toast('模型设置已保存。模型/LoRA 组合未变，无需重启引擎；采样器、steps、调度器等会随下次生成生效。', 'ok', 7000);
+      return;
+    }
+    if (active) {
+      toast('模型设置已保存；当前有任务正在运行/排队，暂不重启引擎。任务结束后下一次生成会自动切换到新模型组合。', 'warn', 10000);
+      return;
+    }
     toast(`模型设置已保存（${launchLoras.length} 个 LoRA 将启用：${summary}），重启引擎中…`, 'ok', 8000);
     try {
       await api.engineRestart({ launch_overrides: { checkpoint_path: s.checkpoint_path, loras: launchLoras } });

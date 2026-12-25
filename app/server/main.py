@@ -320,6 +320,11 @@ def api_engine_log(n: int = 8000):
 
 # ------------------------------------------------------------------ engine
 
+def _engine_active_jobs() -> list:
+    return [j for j in jobs.list_jobs()
+            if j.get("status") in ("running", "postprocess", "queued")]
+
+
 @app.post("/api/engine/start")
 def api_engine_start():
     res = engine.start()
@@ -328,6 +333,9 @@ def api_engine_start():
 
 @app.post("/api/engine/stop")
 def api_engine_stop():
+    active = _engine_active_jobs()
+    if active:
+        raise HTTPException(409, f"还有 {len(active)} 个任务正在运行或排队，未停止引擎；请先取消任务或等它结束。")
     return engine.stop()
 
 
@@ -335,6 +343,9 @@ def api_engine_stop():
 def api_engine_free():
     if not engine.is_running():
         return {"ok": False, "error": "engine not running"}
+    active = _engine_active_jobs()
+    if active:
+        raise HTTPException(409, f"还有 {len(active)} 个任务正在运行或排队，未释放显存；请先取消任务或等它结束。")
     return {"ok": tela_client.free_vram()}
 
 
@@ -343,6 +354,9 @@ def api_engine_restart(body: dict | None = None):
     """Stop engine, optionally persist a config patch and/or apply one-shot
     launch overrides (per-project model/lora combo), then start again."""
     body = body or {}
+    active = _engine_active_jobs()
+    if active:
+        raise HTTPException(409, f"还有 {len(active)} 个任务正在运行或排队，未重启引擎；请先取消任务或等它结束。")
     engine.stop()
     if body.get("patch"):
         config.update_config(body["patch"])

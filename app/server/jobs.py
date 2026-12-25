@@ -707,6 +707,11 @@ def _run_render(job: dict) -> None:
             st = tela_client.poll_job(eng_id)
             poll_fail = 0
         except Exception as exc:
+            if "poll failed 404" in str(exc):
+                raise RuntimeError(
+                    "Tela 已找不到这个渲染任务（404）：引擎可能被重启过。"
+                    "Tela 无法断点续跑，请重新生成。"
+                ) from exc
             poll_fail += 1
             if poll_fail > 900:  # tolerate long engine restarts / weight reloads
                 raise RuntimeError(f"lost engine job: {exc}")
