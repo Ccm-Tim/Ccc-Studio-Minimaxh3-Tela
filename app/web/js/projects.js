@@ -3476,6 +3476,119 @@ function _showWorkParams(item, job, info) {
   document.body.appendChild(overlay);
   pre.focus();
 }
+
+function _openLibraryVideoPreview(item, url, sourceVideo) {
+  const prev = document.querySelector('.lib-viewer-overlay');
+  if (prev) {
+    if (typeof prev.__cccClose === 'function') prev.__cccClose();
+    else prev.remove();
+  }
+  if (sourceVideo) { try { sourceVideo.pause(); } catch { /* */ } }
+  const title = item?.title || item?.name || '视频预览';
+  const overlay = el(`<div class="lib-viewer-overlay" role="dialog" aria-modal="true" aria-label="视频预览">
+    <div class="lib-viewer">
+      <div class="lib-viewer-head">
+        <div class="lib-viewer-title" title="${escHtml(item?.path || title)}">${escHtml(title)}</div>
+        <button class="btn small ghost lib-viewer-close" type="button" title="关闭预览，返回作品库">✕ 返回作品库</button>
+      </div>
+      <div class="lib-viewer-stage">
+        <video class="lib-viewer-video" src="${escHtml(url)}" preload="auto" playsinline tabindex="0"></video>
+        <div class="lib-viewer-state" aria-live="polite">点击视频播放 / 暂停</div>
+      </div>
+      <div class="lib-viewer-controls">
+        <button class="btn small ghost lib-viewer-play" type="button">▶ 播放</button>
+        <span class="lib-viewer-time">0:00 / 0:00</span>
+        <input class="lib-viewer-range" type="range" min="0" max="1000" value="0" aria-label="播放进度">
+        <button class="btn small ghost lib-viewer-fullscreen" type="button" title="全屏预览">⛶ 全屏</button>
+      </div>
+    </div>
+  </div>`);
+  const viewer = overlay.querySelector('.lib-viewer');
+  const video = overlay.querySelector('.lib-viewer-video');
+  const stateLabel = overlay.querySelector('.lib-viewer-state');
+  const playBtn = overlay.querySelector('.lib-viewer-play');
+  const timeLabel = overlay.querySelector('.lib-viewer-time');
+  const range = overlay.querySelector('.lib-viewer-range');
+  const fullBtn = overlay.querySelector('.lib-viewer-fullscreen');
+  let closed = false;
+
+  const fmt = (t) => Number.isFinite(t) && t >= 0 ? _fmtDuration(t) : '0:00';
+  const isPlaying = () => !video.paused && !video.ended;
+  const syncState = () => {
+    playBtn.textContent = isPlaying() ? '⏸ 暂停' : (video.ended ? '↻ 重播' : '▶ 播放');
+    stateLabel.textContent = video.ended ? '点击重播' : '点击视频播放 / 暂停';
+    stateLabel.style.opacity = isPlaying() ? '0' : '1';
+  };
+  const syncTime = () => {
+    const dur = Number.isFinite(video.duration) ? video.duration : 0;
+    timeLabel.textContent = `${fmt(video.currentTime)} / ${fmt(dur)}`;
+    if (dur > 0) range.value = String(Math.round((video.currentTime / dur) * 1000));
+  };
+  const togglePlay = async () => {
+    if (video.ended) video.currentTime = 0;
+    try {
+      if (video.paused || video.ended) await video.play();
+      else video.pause();
+    } catch { /* autoplay policies: leave the play button usable */ }
+    syncState();
+  };
+  const onFsChange = () => {
+    if (!viewer.isConnected) return;
+    fullBtn.textContent = document.fullscreenElement === viewer ? '⛶ 退出全屏' : '⛶ 全屏';
+  };
+  const toggleFullscreen = async () => {
+    try {
+      if (document.fullscreenElement === viewer) {
+        await document.exitFullscreen();
+      } else if (viewer.requestFullscreen) {
+        await viewer.requestFullscreen();
+      } else {
+        toast('当前浏览器不支持全屏', 'warn', 4000);
+      }
+    } catch (e) { toast(`全屏失败: ${e.message || e}`, 'warn', 5000); }
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape' && document.fullscreenElement !== viewer) {
+      e.preventDefault(); e.stopPropagation();
+      close();
+    }
+  };
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKey, true);
+    document.removeEventListener('fullscreenchange', onFsChange);
+    if (document.fullscreenElement === viewer) {
+      try { const p = document.exitFullscreen(); if (p?.catch) p.catch(() => {}); } catch { /* */ }
+    }
+    try { video.pause(); } catch { /* */ }
+    overlay.remove();
+    if (sourceVideo) { try { sourceVideo.currentTime = 0.5; } catch { /* */ } }
+  };
+  overlay.__cccClose = close;
+  overlay.onclick = (e) => { if (e.target === overlay) close(); };
+  overlay.querySelector('.lib-viewer-close').onclick = close;
+  playBtn.onclick = (e) => { e.stopPropagation(); togglePlay(); };
+  video.onclick = togglePlay;
+  fullBtn.onclick = (e) => { e.stopPropagation(); toggleFullscreen(); };
+  range.oninput = () => {
+    if (Number.isFinite(video.duration) && video.duration > 0) {
+      video.currentTime = (Number(range.value) / 1000) * video.duration;
+    }
+  };
+  for (const evName of ['play', 'pause', 'ended', 'timeupdate', 'loadedmetadata', 'durationchange']) {
+    video.addEventListener(evName, () => { syncState(); syncTime(); });
+  }
+  document.addEventListener('keydown', onKey, true);
+  document.addEventListener('fullscreenchange', onFsChange);
+  document.body.appendChild(overlay);
+  video.focus();
+  syncState();
+  syncTime();
+  const p = video.play();
+  if (p?.catch) p.catch(() => { syncState(); });
+}
+
 function _samePath(a, b) {
   return String(a || '').replace(/\\/g, '/').toLowerCase() ===
          String(b || '').replace(/\\/g, '/').toLowerCase();
@@ -3491,7 +3604,7 @@ async function openProjectLibraryPicker(order, holder) {
   const box = el(`<div class="lib-picker col">
     <div class="lib-head row">
       <div class="grow"><h3>从作品库选择</h3>
-        <div class="muted">这里是本项目生成和合并的作品。悬停缩略图自动播放，移开停止。每个作品可分别送剪辑台、超分、查看参数或打开文件夹；送剪辑台后会继续停留在这里，方便连续选择多个，最后自己点 ✕ 关闭。</div></div>
+        <div class="muted">这里是本项目生成和合并的作品。悬停缩略图自动播放，移开停止；点击缩略图可放大预览，支持点击播放/暂停与右下角全屏，关闭预览会回到这里。每个作品可分别送剪辑台、超分、查看参数或打开文件夹；送剪辑台后会继续停留在这里，方便连续选择多个，最后自己点 ✕ 关闭。</div></div>
       <button class="btn small ghost lib-extbtn" type="button" title="把电脑里的其它视频复制一份导入本项目，并标记为外部素材">📎 加入外部视频</button>
       <input class="lib-extfile" type="file" accept="video/*" multiple style="display:none">
       <button class="lib-x" type="button" title="关闭">✕</button>
@@ -3544,6 +3657,20 @@ async function openProjectLibraryPicker(order, holder) {
       try { video.pause(); video.currentTime = 0.5; } catch { /* */ }
     };
     it.onmouseenter = play; it.onmouseleave = stop;
+    const thumb = it.querySelector('.lib-thumb');
+    thumb.tabIndex = 0;
+    thumb.setAttribute('role', 'button');
+    thumb.setAttribute('aria-label', `放大预览：${item.title || item.name}`);
+    thumb.title = '点击放大预览';
+    const openPreview = (e) => {
+      if (e) { e.preventDefault(); e.stopPropagation(); }
+      stop();
+      _openLibraryVideoPreview(item, url, video);
+    };
+    thumb.onclick = openPreview;
+    thumb.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') openPreview(e);
+    };
 
     let workInfo = null;
     let workInfoPromise = null;
