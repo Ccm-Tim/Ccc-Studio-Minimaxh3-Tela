@@ -1535,7 +1535,7 @@ async function renderProject(box) {
   const schedPreset = el(`<div><label>调度器预设（覆盖 shift，等效 ComfyUI 调度器）</label><select id="pj-schedp">
     <option value="">默认（shift 曲线）</option>
     <option value="simple" ${s.scheduler_preset === 'simple' ? 'selected' : ''}>simple（均匀衰减）</option>
-    <option value="simple_shift6" ${s.scheduler_preset === 'simple_shift6' ? 'selected' : ''}>Simple Shift6（shift=6；8 步=朋友曲线）</option>
+    <option value="simple_shift6" ${s.scheduler_preset === 'simple_shift6' ? 'selected' : ''}>Simple Shift6 (shift=6; steps=8)</option>
     <option value="karras" ${s.scheduler_preset === 'karras' ? 'selected' : ''}>karras（ρ=7）</option>
     <option value="exponential" ${s.scheduler_preset === 'exponential' ? 'selected' : ''}>exponential（指数）</option>
     <option value="beta57" ${s.scheduler_preset === 'beta57' ? 'selected' : ''}>beta57（ComfyUI：α0.5 / β0.7）</option>
@@ -1566,7 +1566,7 @@ async function renderProject(box) {
       await renderProject(document.getElementById('view-project'));
     }
     if (e.target.value === 'simple_shift6') {
-      toast('已套用 Simple Shift6：steps 已设为 8，8 步曲线与朋友那条完全一致；采样器、CFG 和 LoRA 未改动。改 steps 后曲线会按 shift=6 重新计算。', 'ok', 9000);
+      toast('已套用 Simple Shift6 (shift=6; steps=8)：steps 已设为 8；采样器、CFG 和 LoRA 未改动。改 steps 后曲线会按 shift=6 重新计算。', 'ok', 9000);
       await flushSave();
       await renderProject(document.getElementById('view-project'));
     }
@@ -1597,8 +1597,14 @@ async function renderProject(box) {
     sched.style.opacity = (preset || customOn) ? '.55' : '';
     sched.title = customOn ? '已勾选自定义采样曲线，当前被覆盖。' : preset ? '当前被调度器预设覆盖，不参与采样。把调度器预设改回「默认（shift 曲线）」后此选项才生效。' : '';
     schedModeNote.style.color = (preset || customOn) ? 'var(--warn)' : '';
+    const stepInput = document.getElementById('pj-steps');
+    if (stepInput) {
+      stepInput.disabled = customOn;
+      stepInput.title = customOn ? '已勾选自定义采样曲线：步数 = sigma 值个数 − 1，这里不参与提交。' : '';
+    }
     if (customOn) {
       const ck = _parseCustomKnots(s.custom_knots);
+      if (stepInput && ck.ok) stepInput.value = ck.steps;
       schedModeNote.textContent = ck.ok
         ? `当前生效：自定义采样曲线（${ck.steps} 步）→ 提交 knots sigma 序列；上方调度器预设与 Shift 均被忽略。`
         : `已勾选自定义采样曲线，但当前无效：${ck.error}。修正前无法提交；取消勾选则使用上面的调度器预设。`;
@@ -1617,6 +1623,10 @@ async function renderProject(box) {
       const auto = computeKnots(s.scheduler_preset, s.steps || 6);
       if (auto) { s.custom_knots = auto; knotsInput.value = auto; }
     }
+    if (!knotsEn.checked) {
+      const si = document.getElementById('pj-steps');
+      if (si) si.value = s.steps || 4;
+    }
     saveProject({ settings: s });
     updateSchedModeNote();
   };
@@ -1627,7 +1637,6 @@ async function renderProject(box) {
   };
   sched.querySelector('select').addEventListener('change', updateSchedModeNote);
   schedPreset.querySelector('select').addEventListener('change', updateSchedModeNote);
-  updateSchedModeNote();
   const samp = el(`<div><label>K采样器</label><select id="pj-sampler">
     ${SAMPLERS.map(v => `<option ${s.sampler === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>`);
   mcard.appendChild(el('<div class="grid2" style="margin-top:8px"></div>'));
@@ -1636,6 +1645,7 @@ async function renderProject(box) {
   const steps = el('<div><label>steps</label><input type="number" id="pj-steps" value="' + (s.steps || 4) + '"></div>');
   g2.appendChild(steps);
   mcard.appendChild(g2);
+  updateSchedModeNote();
   mcard.appendChild(el(`<div class="muted" style="margin-top:6px">调度即 tela 的 shift 参数；tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。勾选「自定义采样曲线」后改用你填写的 sigma 序列，调度器预设与 Shift 均不生效。修改模型组合后点"应用模型设置"重启引擎生效。</div>`));
   const applyM = el('<button class="btn warn" style="margin-top:8px">应用模型设置</button>');
   applyM.onclick = async () => {
@@ -3258,7 +3268,7 @@ function _workKindLabel(item, job) {
 function _schedPresetLabel(key) {
   return ({
     simple: 'simple（均匀衰减）',
-    simple_shift6: 'Simple Shift6（shift=6）',
+    simple_shift6: 'Simple Shift6 (shift=6; steps=8)',
     karras: 'karras（ρ=7）',
     exponential: 'exponential（指数）',
     beta57: 'beta57（ComfyUI：α0.5 / β0.7）',

@@ -434,7 +434,7 @@ export async function render(page) {
     <div><label>调度器预设（换算成等效 knots，覆盖 shift）</label><select id="st-schedp">
       <option value="">默认（shift 曲线）</option>
       <option value="simple" ${state.sched_preset === 'simple' ? 'selected' : ''}>simple（均匀衰减）</option>
-      <option value="simple_shift6" ${state.sched_preset === 'simple_shift6' ? 'selected' : ''}>Simple Shift6（shift=6）</option>
+      <option value="simple_shift6" ${state.sched_preset === 'simple_shift6' ? 'selected' : ''}>Simple Shift6 (shift=6; steps=8)</option>
       <option value="karras" ${state.sched_preset === 'karras' ? 'selected' : ''}>karras（ρ=7）</option>
       <option value="exponential" ${state.sched_preset === 'exponential' ? 'selected' : ''}>exponential（指数）</option>
       <option value="beta57" ${state.sched_preset === 'beta57' ? 'selected' : ''}>beta57（ComfyUI：α0.5 / β0.7）</option>

@@ -363,7 +363,7 @@ function renderSettingsCol(box) {
     <div><label>调度器预设（换算成等效 knots，覆盖 shift）</label><select id="wb-schedp">
       <option value="">默认（shift 曲线）</option>
       <option value="simple" ${st.scheduler_preset === 'simple' ? 'selected' : ''}>simple（均匀衰减）</option>
-      <option value="simple_shift6" ${st.scheduler_preset === 'simple_shift6' ? 'selected' : ''}>Simple Shift6（shift=6）</option>
+      <option value="simple_shift6" ${st.scheduler_preset === 'simple_shift6' ? 'selected' : ''}>Simple Shift6 (shift=6; steps=8)</option>
       <option value="karras" ${st.scheduler_preset === 'karras' ? 'selected' : ''}>karras（ρ=7）</option>
       <option value="exponential" ${st.scheduler_preset === 'exponential' ? 'selected' : ''}>exponential（指数）</option>
       <option value="beta57" ${st.scheduler_preset === 'beta57' ? 'selected' : ''}>beta57（ComfyUI：α0.5 / β0.7）</option>
