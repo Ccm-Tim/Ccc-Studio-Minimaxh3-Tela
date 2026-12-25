@@ -1528,9 +1528,6 @@ async function renderProject(box) {
   };
   renderOtherLoras();
 
-  const sched = el(`<div><label>调度（shift 预设）</label><select id="pj-sched">
-    ${SCHED_OPTS.map(o => `<option value="${o.v}" ${s.scheduler === o.v ? 'selected' : ''}>${o.t}</option>`).join('')}</select></div>`);
-  mcard.appendChild(sched);
   // 调度器预设：tela 无命名调度器，预设会换算成等效 knots sigma 序列提交
   const schedPreset = el(`<div><label>调度器预设（覆盖 shift，等效 ComfyUI 调度器）</label><select id="pj-schedp">
     <option value="">默认（shift 曲线）</option>
@@ -1591,12 +1588,12 @@ async function renderProject(box) {
     const preset = schedPreset.querySelector('select').value;
     const customOn = !!s.custom_knots_enabled;
     const fixedV2 = !customOn && preset === 'h3_progressive_v2';
-    const shift = sched.querySelector('select').value;
+    const shift = shiftInput.value.trim() || '12/3';
     const shiftText = SCHED_OPTS.find(o => o.v === shift)?.t || shift;
     schedPreset.querySelector('select').disabled = customOn;
-    sched.querySelector('select').disabled = customOn;
-    sched.style.opacity = (preset || customOn) ? '.55' : '';
-    sched.title = customOn ? '已勾选自定义采样曲线，当前被覆盖。' : preset ? '当前被调度器预设覆盖，不参与采样。把调度器预设改回「默认（shift 曲线）」后此选项才生效。' : '';
+    shiftInput.disabled = customOn;
+    shiftField.style.opacity = (preset || customOn) ? '.55' : '';
+    shiftField.title = customOn ? '已勾选自定义采样曲线，当前被覆盖。' : preset ? '当前被调度器预设覆盖，不参与采样。把调度器预设改回「默认（shift 曲线）」后此选项才生效。' : '';
     schedModeNote.style.color = (preset || customOn) ? 'var(--warn)' : '';
     // mcard is not attached to document yet while renderProject builds it.
     // Use the element reference so V2 also locks Steps on initial render.
@@ -1610,14 +1607,14 @@ async function renderProject(box) {
       const ck = _parseCustomKnots(s.custom_knots);
       if (stepInput && ck.ok) stepInput.value = ck.steps;
       schedModeNote.textContent = ck.ok
-        ? `当前生效：自定义采样曲线（${ck.steps} 步）→ 提交 knots sigma 序列；上方调度器预设与 Shift 均被忽略。`
+        ? `当前生效：自定义采样曲线（${ck.steps} 步）→ 提交 knots sigma 序列；调度器预设与 Shift 均被忽略。`
         : `已勾选自定义采样曲线，但当前无效：${ck.error}。修正前无法提交；取消勾选则使用上面的调度器预设。`;
       knotsHelp.textContent = `已启用：${KNOTS_HELP}`;
       return;
     }
     if (fixedV2 && stepInput) stepInput.value = 15;
     schedModeNote.textContent = preset
-      ? `当前生效：调度器预设 ${_schedPresetLabel(preset)} → 生成 knots sigma 序列；上方 shift 预设「${shiftText}」被覆盖，本次不生效。`
+      ? `当前生效：调度器预设 ${_schedPresetLabel(preset)} → 生成 knots sigma 序列；Shift「${shiftText}」被覆盖，本次不生效。`
         + (fixedV2 ? ' Steps 已锁定为 15（手动修改无效）。' : '')
       : `当前生效：shift 预设「${shiftText}」→ 提交 shift=${shift}。`;
     knotsHelp.textContent = `未启用：留空且不勾选时使用上方调度器预设。${KNOTS_HELP}`;
@@ -1641,23 +1638,29 @@ async function renderProject(box) {
     saveProject({ settings: s });
     updateSchedModeNote();
   };
-  sched.querySelector('select').addEventListener('change', updateSchedModeNote);
   schedPreset.querySelector('select').addEventListener('change', updateSchedModeNote);
   const samp = el(`<div><label>K采样器</label><select id="pj-sampler">
     ${SAMPLERS.map(v => `<option ${s.sampler === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>`);
-  mcard.appendChild(el('<div class="grid2" style="margin-top:8px"></div>'));
+  const cfgField = el(`<div><label>CFG</label><input type="number" step="0.1" min="0" id="pj-cfg" value="${Number.isFinite(Number(s.cfg)) ? Number(s.cfg) : 1}" title="提示词引导强度；1.0 常用，&gt;1 需要负向词，数值过高可能过饱和/损坏画面"></div>`);
+  const shiftField = el(`<div><label>Shift（视/音）</label><input id="pj-shift" list="pj-shift-list" value="${escHtml(s.scheduler || '12/3')}" placeholder="12/3" autocomplete="off" title="视频/音频双时钟，例如 12/3；仅在调度器预设为默认且未勾选自定义曲线时生效"><datalist id="pj-shift-list">${SCHED_OPTS.map(o => `<option value="${o.v}">${o.t}</option>`).join('')}</datalist></div>`);
+  const shiftInput = shiftField.querySelector('input');
   const g2 = el('<div class="grid2" style="margin-top:8px"></div>');
   g2.appendChild(samp);
   const steps = el('<div><label>steps</label><input type="number" id="pj-steps" value="' + (s.steps || 4) + '"></div>');
   g2.appendChild(steps);
+  g2.appendChild(cfgField);
+  g2.appendChild(shiftField);
   mcard.appendChild(g2);
+  shiftInput.addEventListener('change', updateSchedModeNote);
   updateSchedModeNote();
-  mcard.appendChild(el(`<div class="muted" style="margin-top:6px">调度即 tela 的 shift 参数；tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。选中 H3 渐进 V2 时 Steps 会锁定为 15；勾选「自定义采样曲线」后改用你填写的 sigma 序列，调度器预设与 Shift 均不生效。修改模型/LoRA 组合后可点「应用模型设置」：组合未变只保存不重启；有任务运行时不会重启，任务结束后下一次生成会自动切换。</div>`));
+  mcard.appendChild(el(`<div class="muted pj-param-help"><b>这几个是什么？</b><br><b>采样器</b> = 每步去噪的走法；<b>步数</b> = 迭代多少次（少一点更快）；<b>CFG</b> = 提示词引导强度（1.0 常用，&gt;1 需要负向词）；<b>Shift</b> = 视频/音频的时间分配。不懂就保持默认。<br><span style="display:block;margin-top:5px">调度即 Tela 的 shift 参数；Tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。选中 H3 渐进 V2 时 Steps 会锁定为 15；勾选「自定义采样曲线」后改用你填写的 sigma 序列，调度器预设与 Shift 均不生效。</span></div>`));
   const applyM = el('<button class="btn warn" style="margin-top:8px">应用模型设置</button>');
   applyM.onclick = async () => {
-    s.scheduler = sched.querySelector('select').value;
+    s.scheduler = shiftInput.value.trim() || '12/3';
     s.sampler = samp.querySelector('select').value;
     s.steps = parseInt(steps.querySelector('input').value) || 4;
+    const cfgVal = parseFloat(cfgField.querySelector('input').value);
+    s.cfg = Number.isFinite(cfgVal) ? Math.max(0, cfgVal) : 1;
     s.custom_shift = s.scheduler;
     s.checkpoint_path = ckSel.value;
     // 强度保留：加速读输入框；其它 LoRA 按路径保留已调数值（新选中的默认 1.0）
@@ -2372,6 +2375,8 @@ function buildGroupParams(g) {
   const gidx = (s.gen_groups || []).indexOf(g);
   const previewEst = groupPreviewEstimate(g, gidx);
   const previewHeavy = !!previewEst?.heavy;
+  const cfgNum = Number(s.cfg);
+  const cfg = s.cfg !== null && s.cfg !== undefined && s.cfg !== '' && Number.isFinite(cfgNum) ? cfgNum : 1;
   let previewMode = 'auto';
   if (g.preview_force) previewMode = previewHeavy ? 'linear' : 'auto';
   else if (previewHeavy) previewMode = 'off';
@@ -2382,7 +2387,7 @@ function buildGroupParams(g) {
     prompt: g.prompt, prompt_neg: s.prompt_neg || '',
     frames: g.frames || 73, size: g.size || '480x832', seed: g.seed ?? -1,
     audio: (g.refs?.audio?.length) ? undefined : 'generate',
-    sampler: s.sampler || 'lcm', steps: s.steps || 4, shift: s.scheduler || '12/3',
+    sampler: s.sampler || 'lcm', steps: s.steps || 4, shift: s.scheduler || '12/3', cfg,
     project_id: pid, group_id: g.id,
     preview: previewMode,
     preview_force: !!g.preview_force,
@@ -2409,10 +2414,6 @@ function buildGroupParams(g) {
     params.knots = knots;
     params.steps = knots.split(',').length - 1;
     delete params.shift;
-  }
-  if (!useCustomKnots && s.scheduler_preset === 'h3_progressive_v2') {
-    params.sampler = 'er_sde';
-    params.cfg = 1;
   }
   // Snapshot fields that are otherwise only ambient project settings. They
   // are ignored by the Tela payload builder but make old work params readable.

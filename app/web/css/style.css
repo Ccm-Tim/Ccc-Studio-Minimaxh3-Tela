@@ -1070,3 +1070,14 @@ html[data-theme="light"] .ui-theme-btn.active { background: #f1f6ff; }
   .oname-sub { display: block; margin: 2px 0 0; }
   .oname-fields { grid-template-columns: 1fr; }
 }
+
+.pj-param-help {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--acc);
+  border-radius: 6px;
+  background: rgba(79, 140, 255, .07);
+  line-height: 1.65;
+}
+.pj-param-help > b:first-child { color: var(--txt); }
+.pj-param-help b { color: #ffd28a; }
