@@ -1592,6 +1592,7 @@ async function renderProject(box) {
     const shiftText = SCHED_OPTS.find(o => o.v === shift)?.t || shift;
     schedPreset.querySelector('select').disabled = customOn;
     shiftInput.disabled = customOn;
+    shiftCommon.disabled = customOn;
     shiftField.style.opacity = (preset || customOn) ? '.55' : '';
     shiftField.title = customOn ? '已勾选自定义采样曲线，当前被覆盖。' : preset ? '当前被调度器预设覆盖，不参与采样。把调度器预设改回「默认（shift 曲线）」后此选项才生效。' : '';
     schedModeNote.style.color = (preset || customOn) ? 'var(--warn)' : '';
@@ -1642,8 +1643,16 @@ async function renderProject(box) {
   const samp = el(`<div><label>K采样器</label><select id="pj-sampler">
     ${SAMPLERS.map(v => `<option ${s.sampler === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>`);
   const cfgField = el(`<div><label>CFG</label><input type="number" step="0.1" min="0" id="pj-cfg" value="${Number.isFinite(Number(s.cfg)) ? Number(s.cfg) : 1}" title="提示词引导强度；1.0 常用，&gt;1 需要负向词，数值过高可能过饱和/损坏画面"></div>`);
-  const shiftField = el(`<div><label>Shift（视/音）</label><input id="pj-shift" list="pj-shift-list" value="${escHtml(s.scheduler || '12/3')}" placeholder="12/3" autocomplete="off" title="视频/音频双时钟，例如 12/3；仅在调度器预设为默认且未勾选自定义曲线时生效"><datalist id="pj-shift-list">${SCHED_OPTS.map(o => `<option value="${o.v}">${o.t}</option>`).join('')}</datalist></div>`);
-  const shiftInput = shiftField.querySelector('input');
+  const shiftField = el(`<div style="grid-column:1/-1"><label>Shift（视/音）</label>
+    <select id="pj-shift-common" title="选择常用 Shift 预设" style="width:100%">
+      <option value="">常用预设…</option>
+      ${SCHED_OPTS.map(o => `<option value="${o.v}">${o.t}</option>`).join('')}
+    </select>
+    <input id="pj-shift" value="${escHtml(s.scheduler || '12/3')}" placeholder="也可直接填，例如 8/2" autocomplete="off" title="视频/音频双时钟；仅在调度器预设为默认且未勾选自定义曲线时生效" style="width:100%;margin-top:6px">
+  </div>`);
+  const shiftInput = shiftField.querySelector('#pj-shift');
+  const shiftCommon = shiftField.querySelector('#pj-shift-common');
+  shiftCommon.value = SCHED_OPTS.some(o => o.v === shiftInput.value.trim()) ? shiftInput.value.trim() : '';
   const g2 = el('<div class="grid2" style="margin-top:8px"></div>');
   g2.appendChild(samp);
   const steps = el('<div><label>steps</label><input type="number" id="pj-steps" value="' + (s.steps || 4) + '"></div>');
@@ -1652,8 +1661,17 @@ async function renderProject(box) {
   g2.appendChild(shiftField);
   mcard.appendChild(g2);
   shiftInput.addEventListener('change', updateSchedModeNote);
+  shiftInput.addEventListener('input', () => {
+    const v = shiftInput.value.trim();
+    shiftCommon.value = SCHED_OPTS.some(o => o.v === v) ? v : '';
+  });
+  shiftCommon.addEventListener('change', () => {
+    if (!shiftCommon.value) return;
+    shiftInput.value = shiftCommon.value;
+    shiftInput.dispatchEvent(new Event('change', { bubbles: true }));
+  });
   updateSchedModeNote();
-  mcard.appendChild(el(`<div class="muted pj-param-help"><b>这几个是什么？</b><br><b>采样器</b> = 每步去噪的走法；<b>步数</b> = 迭代多少次（少一点更快）；<b>CFG</b> = 提示词引导强度（1.0 常用，&gt;1 需要负向词）；<b>Shift</b> = 视频/音频的时间分配。不懂就保持默认。<br><span style="display:block;margin-top:5px">调度即 Tela 的 shift 参数；Tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。选中 H3 渐进 V2 时 Steps 会锁定为 15；勾选「自定义采样曲线」后改用你填写的 sigma 序列，调度器预设与 Shift 均不生效。</span></div>`));
+  mcard.appendChild(el(`<div class="muted pj-param-help"><b>这几个是什么？</b><br><b>采样器</b> = 每步去噪的走法；<b>步数</b> = 迭代多少次（少一点更快）；<b>CFG</b> = 提示词引导强度（1.0 常用，&gt;1 需要负向词）；<b>Shift</b> = 视频/音频的时间分配（常用 12/3 标准、6/3 轻快、15/3 平滑、17/3 电影感，也可直接填其它值）。不懂就保持默认。<br><span style="display:block;margin-top:5px">调度即 Tela 的 shift 参数；Tela 无 ComfyUI 式命名调度器，「调度器预设」会换算成等效的 knots sigma 序列提交（等效 beta57/simple 等）。选中 H3 渐进 V2 时 Steps 会锁定为 15；勾选「自定义采样曲线」后改用你填写的 sigma 序列，调度器预设与 Shift 均不生效。</span></div>`));
   const applyM = el('<button class="btn warn" style="margin-top:8px">应用模型设置</button>');
   applyM.onclick = async () => {
     s.scheduler = shiftInput.value.trim() || '12/3';
