@@ -57,6 +57,19 @@ const SAMPLERS = ['lcm', 'euler', 'piflow', 'res_2s', 'euler_ancestral', 'res_mu
   'dpmpp_2m', 'dpmpp_2m_sde', 'er_sde', 'dpmpp_3m_sde'];
 const SCHED_OPTS = [{ v: '12/3', t: '标准 12/3' }, { v: '6/3', t: '轻快 6/3' },
   { v: '15/3', t: '平滑 15/3' }, { v: '17/3', t: '电影感 17/3' }];
+const SIGMA_PRESETS = [
+  { id: 'sigma_5_dmad', t: '1 · 5步 Sigmas（配4步 LoRA，如 DMAD）', csv: '1,0.98234,0.9234,0.7207,0.3604,0' },
+  { id: 'sigma_6_viggle', t: '2 · Viggle Remake Edit 6步 Sigmas', csv: '1,0.983607,0.96,0.923077,0.857143,0.705882,0' },
+  { id: 'sigma_8', t: '3 · 8步 Sigmas', csv: '1,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0' },
+  { id: 'sigma_10', t: '4 · 10步 Sigmas（吃猪侠）', csv: '1,0.9882,0.973,0.9524,0.9231,0.878,0.8,0.6316,0.4737,0.1579,0' },
+  { id: 'sigma_12', t: '5 · 12步 Sigmas', csv: '1,0.9925,0.9836,0.973,0.96,0.9438,0.9231,0.8955,0.8571,0.8,0.7059,0.5217,0' },
+  { id: 'sigma_15', t: '6 · 15步 Sigmas（吃猪侠）', csv: '1,0.99,0.975,0.95,0.915,0.87,0.81,0.735,0.645,0.545,0.435,0.325,0.22,0.13,0.055,0' },
+];
+function _sigmaPresetIdFor(raw) {
+  const cur = _parseCustomKnots(raw);
+  if (!cur.ok) return '__custom';
+  return SIGMA_PRESETS.find(p => _parseCustomKnots(p.csv).csv === cur.csv)?.id || '__custom';
+}
 const REF_MP_CHOICES = [
   ['', '默认（自适应）'], ['match', 'match（匹配）'], ['max', 'max（不放大）'],
   ['0.23mp', '0.23 MP'], ['0.3mp', '0.3 MP'], ['0.4mp', '0.4 MP'], ['0.5mp', '0.5 MP'],
@@ -1572,18 +1585,26 @@ async function renderProject(box) {
   const schedModeNote = el('<div class="muted" style="margin-top:4px"></div>');
   mcard.appendChild(schedModeNote);
   const customKnotsWrap = el(`<div style="margin-top:10px">
-    <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-      <input type="checkbox" id="pj-knots-en" ${s.custom_knots_enabled ? 'checked' : ''}>
-      <span><b>自定义采样曲线</b>（Sigma / knots；勾选后覆盖上方调度器预设）</span>
-    </label>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;flex:1 1 auto">
+        <input type="checkbox" id="pj-knots-en" ${s.custom_knots_enabled ? 'checked' : ''}>
+        <span><b>自定义采样曲线</b>（Sigma / knots；勾选后覆盖上方调度器预设）</span>
+      </label>
+      <select id="pj-knots-preset" title="选择 Sigma 预设，自动填入下面的 knots" aria-label="Sigma 预设" style="max-width:220px;margin-left:auto">
+        ${SIGMA_PRESETS.map(p => `<option value="${p.id}">${p.t}</option>`).join('')}
+        <option value="__custom">7 · 自定义</option>
+      </select>
+    </div>
     <input type="text" id="pj-knots" style="width:100%;margin-top:4px" value="${escHtml(s.custom_knots || '')}" placeholder="例如 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0">
     <div class="muted" id="pj-knots-help" style="margin-top:4px"></div>
   </div>`);
   mcard.appendChild(customKnotsWrap);
   const knotsEn = customKnotsWrap.querySelector('#pj-knots-en');
+  const knotsPresetSel = customKnotsWrap.querySelector('#pj-knots-preset');
   const knotsInput = customKnotsWrap.querySelector('#pj-knots');
   const knotsHelp = customKnotsWrap.querySelector('#pj-knots-help');
-  const KNOTS_HELP = '逗号分隔的 sigma 序列（就是 Tela 的 knots）；值域 0–1、严格递减、末尾为 0，点数−1 就是步数。';
+  knotsPresetSel.value = _sigmaPresetIdFor(s.custom_knots);
+  const KNOTS_HELP = '逗号分隔的 sigma 序列（就是 Tela 的 knots）；值域 0–1、严格递减、末尾为 0，点数−1 就是步数。可从上方选 6 个 Sigma 预设，选「自定义」会清空后手填。';
   function updateSchedModeNote() {
     const preset = schedPreset.querySelector('select').value;
     const customOn = !!s.custom_knots_enabled;
@@ -1606,7 +1627,7 @@ async function renderProject(box) {
     }
     if (customOn) {
       const ck = _parseCustomKnots(s.custom_knots);
-      if (stepInput && ck.ok) stepInput.value = ck.steps;
+      if (stepInput) stepInput.value = ck.ok ? ck.steps : '';
       schedModeNote.textContent = ck.ok
         ? `当前生效：自定义采样曲线（${ck.steps} 步）→ 提交 knots sigma 序列；调度器预设与 Shift 均被忽略。`
         : `已勾选自定义采样曲线，但当前无效：${ck.error}。修正前无法提交；取消勾选则使用上面的调度器预设。`;
@@ -1627,6 +1648,7 @@ async function renderProject(box) {
       const auto = computeKnots(s.scheduler_preset, s.steps || 6);
       if (auto) { s.custom_knots = auto; knotsInput.value = auto; }
     }
+    knotsPresetSel.value = _sigmaPresetIdFor(s.custom_knots);
     if (!knotsEn.checked) {
       const si = steps.querySelector('input');
       if (si) si.value = s.steps || 4;
@@ -1636,6 +1658,16 @@ async function renderProject(box) {
   };
   knotsInput.onchange = () => {
     s.custom_knots = knotsInput.value.trim();
+    knotsPresetSel.value = _sigmaPresetIdFor(s.custom_knots);
+    saveProject({ settings: s });
+    updateSchedModeNote();
+  };
+  knotsPresetSel.onchange = () => {
+    const chosen = SIGMA_PRESETS.find(p => p.id === knotsPresetSel.value);
+    s.custom_knots = chosen ? chosen.csv : '';
+    knotsInput.value = s.custom_knots;
+    knotsEn.checked = true;
+    s.custom_knots_enabled = true;
     saveProject({ settings: s });
     updateSchedModeNote();
   };
