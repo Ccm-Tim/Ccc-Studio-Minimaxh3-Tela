@@ -1,5 +1,9 @@
 # 更新日志
 
+## v0.1.6 — 2026-12-26
+
+- **修复「停止服务」只停引擎、WebUI 后端还在跑**：新增 `/api/service/stop`，有活动任务时 409；否则先停 Tela 引擎，等响应发出后退出 pythonw 后端。前端「停止服务」只在接口成功后提示，并显示“服务已停止”、禁用按钮，不再把只停引擎误报成整个服务已停。
+
 ## v0.1.5 — 2026-12-26
 
 - **修复双击「创建桌面快捷方式.bat」没有创建图标**：Windows cmd 对 LF 换行的 UTF-8 `.bat` 在 `chcp 65001` 后会截断命令（复现为 `'nd'` / `'ot'` / `'rshell.exe'` 不是内部或外部命令）。已将 `scripts/创建桌面快捷方式.bat`、`scripts/make_shortcuts.bat`、`scripts/start_webui.bat`、`scripts/install.bat` 统一改为 CRLF；并通过 `cmd.exe` 实际双击路径验证能在项目根目录和桌面生成 `Ccc Studio.lnk`、`旧WebUI.lnk`。另在解压根目录新增 `创建桌面快捷方式.bat` 入口，方便直接看到和双击。

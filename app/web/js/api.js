@@ -32,6 +32,7 @@ export const api = {
 
   engineStart: () => req('POST', '/api/engine/start'),
   engineStop: () => req('POST', '/api/engine/stop'),
+  serviceStop: () => req('POST', '/api/service/stop'),
   engineFree: () => req('POST', '/api/engine/free'),
   engineRestart: (patch) => req('POST', '/api/engine/restart', patch),
   engineProfile: () => req('GET', '/api/engine/profile'),

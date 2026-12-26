@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import mimetypes
+import os
 import queue as pyqueue
 import threading
 import time
@@ -337,6 +338,25 @@ def api_engine_stop():
     if active:
         raise HTTPException(409, f"还有 {len(active)} 个任务正在运行或排队，未停止引擎；请先取消任务或等它结束。")
     return engine.stop()
+
+
+def _exit_backend_after_reply() -> None:
+    """Let the HTTP response reach the browser, then terminate this pythonw process."""
+    time.sleep(0.8)
+    os._exit(0)
+
+
+@app.post("/api/service/stop")
+def api_service_stop():
+    """Stop Tela and the local Ccc Studio WebUI/backend together."""
+    active = _engine_active_jobs()
+    if active:
+        raise HTTPException(409, f"还有 {len(active)} 个任务正在运行或排队，未停止服务；请先取消任务或等它结束。")
+    result = engine.stop()
+    if not result.get("stopped") and result.get("error") not in ("", "not running"):
+        raise HTTPException(500, f"停止 Tela 引擎失败：{result.get('error')}")
+    threading.Thread(target=_exit_backend_after_reply, name="cc-studio-shutdown", daemon=True).start()
+    return {"ok": True, "engine": result}
 
 
 @app.post("/api/engine/free")

@@ -1,5 +1,5 @@
 // 🎬 项目视频工作台 — 项目卡片墙 → 项目内页（生成 + 排序 + 剪辑 + 合并输出）
-import { api } from './api.js?v=12';
+import { api } from './api.js?v=13';
 import { el, toast, openModal, closeModal, framesToSeconds, secondsToFrames, snapFrames, mediaUrl,
          wireRefDrag, pushUploadingRef, finishUploadingRef, computeKnots } from './components.js?v=7';
 import { createPromptEditor, refreshPromptEditor, insertPromptAsset, syncPromptEditor } from './components/prompt_editor.js?v=1';
@@ -4761,6 +4761,7 @@ function updateEngineBadge(st) {
 }
 
 let engineBusy = false;
+let serviceStopped = false;
 engBtn.onclick = async () => {
   if (engineBusy) { toast('引擎正在启动中，请稍候…'); return; }
   try {
@@ -4788,6 +4789,7 @@ engBtn.onclick = async () => {
 };
 
 async function pollEngine() {
+  if (serviceStopped) return;
   try { updateEngineBadge(await api.getStatus()); } catch { /* backend down */ }
 }
 
@@ -4821,6 +4823,7 @@ function updatePerfStrip(m) {
 }
 
 async function pollMetrics() {
+  if (serviceStopped) return;
   try { updatePerfStrip(await (await fetch('/api/metrics')).json()); } catch { /* */ }
 }
 
@@ -4835,6 +4838,7 @@ async function boot() {
   pollMetrics();
   setInterval(pollMetrics, 3000);
   setInterval(async () => {
+    if (serviceStopped) return;
     pollEngine();
     jobs = await api.jobs().catch(() => []);
     if (view === 'project' && pid) {
@@ -4885,10 +4889,25 @@ async function boot() {
     } catch { /* explicit save remains available */ }
   });
   document.getElementById('btn-stop').onclick = async () => {
-    if (!confirm('停止后台服务（WebUI 与引擎）？浏览器页面关闭后服务不再运行。')) return;
-    try { await api.engineStop(); } catch { /* */ }
-    toast('服务已停止', 'ok');
-    pollEngine();
+    const stopBtn = document.getElementById('btn-stop');
+    if (stopBtn.disabled || serviceStopped) return;
+    if (!confirm('停止 Ccc Studio 后台服务与 Tela 引擎？\n\n停止后本页将无法继续操作，需要重新双击 Ccc Studio 快捷方式启动。')) return;
+    stopBtn.disabled = true;
+    const oldText = stopBtn.textContent;
+    stopBtn.textContent = '正在停止…';
+    try {
+      await api.serviceStop();
+      serviceStopped = true;
+      engBadge.textContent = '服务已停止';
+      engBadge.className = 'badge dim';
+      engBtn.disabled = true;
+      stopBtn.textContent = '服务已停止';
+      toast('服务已停止：Tela 引擎和 WebUI 后端均已关闭。现在可以关闭此页面。', 'ok', 9000);
+    } catch (e) {
+      stopBtn.disabled = false;
+      stopBtn.textContent = oldText;
+      toast(`停止服务失败: ${e.message}`, 'err', 8000);
+    }
   };
   // 释放显存 / 释放内存
   document.getElementById('btn-free').onclick = async () => {
