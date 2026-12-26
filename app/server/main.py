@@ -373,7 +373,11 @@ def api_projects():
 
 @app.post("/api/projects")
 def api_project_create(body: dict):
-    return projects.create(body.get("name", "未命名工程"), body)
+    name = str(body.get("name") or "").strip()
+    error = projects.validate_project_name(name)
+    if error:
+        raise HTTPException(400, error)
+    return projects.create(name, body)
 
 
 @app.get("/api/projects/{pid}")

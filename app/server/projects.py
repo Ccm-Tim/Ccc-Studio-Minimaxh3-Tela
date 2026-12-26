@@ -15,9 +15,11 @@ into the folder layout the first time it is updated.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
-import uuid
+import unicodedata
+from datetime import datetime
 from pathlib import Path
 
 from . import config
@@ -60,8 +62,50 @@ def asset_dir(pid: str, kind: str) -> Path:
     return d
 
 
+def validate_project_name(name: str) -> str | None:
+    """Return a user-facing error for an invalid display/project name, else None."""
+    text = str(name or "").strip()
+    if not text:
+        return "请输入项目名称"
+    if len(text) > 60:
+        return "项目名称最多 60 个字符"
+    if any(c in '<>:"/\\|?*' or ord(c) < 32 for c in text):
+        return '项目名称不能包含 Windows 文件夹非法字符：\\ / : * ? " < > |'
+    if text.endswith("."):
+        return "项目名称不能以句点结尾"
+    if not _project_slug(text):
+        return "项目名称至少要包含中文、英文字母或数字"
+    return None
+
+
+def _project_slug(name: str) -> str:
+    """Turn a user name into a Windows-safe ASCII folder suffix.
+
+    中文转无声调拼音，英文/数字保留；空格、标点折叠成下划线，其它符号忽略。
+    """
+    try:
+        from pypinyin import lazy_pinyin
+        text = "".join(lazy_pinyin(str(name or "")))
+    except Exception:
+        # Old embedded runtimes may not have pypinyin. Keep ASCII names usable;
+        # Chinese-only names need the bundled runtime with pypinyin installed.
+        text = str(name or "")
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")[:60].strip("_")
+
+
+def _new_project_id(name: str) -> str:
+    base = f"{datetime.now().strftime('%Y-%m-%d')}_{_project_slug(name) or 'project'}"
+    pid = base
+    n = 2
+    while _folder(pid).exists() or _legacy(pid).exists():
+        pid = f"{base}_{n}"
+        n += 1
+    return pid
+
+
 def create(name: str, data: dict | None = None) -> dict:
-    pid = f"proj_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    pid = _new_project_id(name)
     folder = _folder(pid)
     for sub in _SUBDIRS:
         (folder / sub).mkdir(parents=True, exist_ok=True)

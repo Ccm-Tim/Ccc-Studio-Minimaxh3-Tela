@@ -71,6 +71,145 @@ function _sigmaPresetIdFor(raw) {
   if (!cur.ok) return '__custom';
   return SIGMA_PRESETS.find(p => _parseCustomKnots(p.csv).csv === cur.csv)?.id || '__custom';
 }
+
+// 原生 <select> 带搜索的浮层版本。保留原 select 作为真实值和 options 来源，
+// 这样保存、提交和已有的联动代码不需要改动。
+let _searchSelectClose = null;
+function makeSearchSelect(select, opts = {}) {
+  select.classList.add('ssel-native');
+  const wrap = el(`<div class="ssel"></div>`);
+  const btn = el(`<button type="button" class="ssel-btn" aria-haspopup="listbox" aria-expanded="false"><span class="ssel-value"></span><span class="ssel-caret">▾</span></button>`);
+  if (opts.name) btn.setAttribute('aria-label', opts.name);
+  const pop = el(`<div class="ssel-pop" hidden>
+    <input type="search" class="ssel-input" placeholder="${escHtml(opts.searchPlaceholder || '搜索…')}" aria-label="${escHtml(opts.searchPlaceholder || '搜索选项')}" autocomplete="off" spellcheck="false">
+    <div class="ssel-list" role="listbox"></div>
+    <div class="ssel-empty muted" hidden>没有匹配项</div>
+  </div>`);
+  wrap.append(select, btn);
+  const valueEl = btn.querySelector('.ssel-value');
+  const input = pop.querySelector('.ssel-input');
+  const list = pop.querySelector('.ssel-list');
+  const empty = pop.querySelector('.ssel-empty');
+  let isOpen = false;
+
+  const sync = () => {
+    const o = select.options[select.selectedIndex];
+    valueEl.textContent = o ? o.textContent : '';
+    btn.title = o ? o.textContent : '';
+  };
+  const build = () => {
+    const terms = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const frag = document.createDocumentFragment();
+    let shown = 0;
+    for (const o of select.options) {
+      const hay = `${o.textContent} ${o.value}`.toLowerCase();
+      if (terms.length && !terms.every(t => hay.includes(t))) continue;
+      shown++;
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'ssel-opt' + (o.value === select.value ? ' selected' : '');
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', o.value === select.value ? 'true' : 'false');
+      item.title = o.textContent;
+      item.textContent = o.textContent;
+      item.onclick = () => {
+        select.value = o.value;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        sync();
+        close();
+        btn.focus();
+      };
+      frag.appendChild(item);
+    }
+    list.replaceChildren(frag);
+    empty.hidden = shown > 0;
+    if (!terms.length) list.querySelector('.ssel-opt.selected')?.scrollIntoView({ block: 'nearest' });
+  };
+  const position = () => {
+    const r = btn.getBoundingClientRect();
+    const vw = document.documentElement.clientWidth;
+    const vh = window.innerHeight;
+    const width = Math.min(Math.max(r.width, 420), vw - 16);
+    pop.style.width = `${width}px`;
+    let left = r.left;
+    if (left + width > vw - 8) left = vw - width - 8;
+    pop.style.left = `${Math.max(8, left)}px`;
+    pop.style.top = '0px';
+    const ph = pop.offsetHeight;
+    let top = r.bottom + 5;
+    if (top + ph > vh - 8) top = Math.max(8, r.top - 5 - ph);
+    pop.style.top = `${top}px`;
+  };
+  function close() {
+    if (!isOpen) return;
+    isOpen = false;
+    pop.hidden = true;
+    pop.remove();
+    btn.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', onPointer, true);
+    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('resize', position);
+    window.removeEventListener('scroll', onScroll, true);
+    if (_searchSelectClose === close) _searchSelectClose = null;
+  }
+  function onPointer(e) {
+    if (!wrap.contains(e.target) && !pop.contains(e.target)) close();
+  }
+  function onKey(e) {
+    if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      close(); btn.focus();
+    }
+  }
+  function onScroll(e) {
+    if (!pop.contains(e.target)) close();
+  }
+  function openPop() {
+    if (isOpen) return;
+    if (_searchSelectClose) _searchSelectClose();
+    _searchSelectClose = close;
+    isOpen = true;
+    input.value = '';
+    build();
+    if (pop.parentNode !== document.body) document.body.appendChild(pop);
+    pop.hidden = false;
+    btn.setAttribute('aria-expanded', 'true');
+    position();
+    document.addEventListener('pointerdown', onPointer, true);
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('resize', position);
+    window.addEventListener('scroll', onScroll, true);
+    requestAnimationFrame(() => {
+      input.focus();
+      list.querySelector('.ssel-opt.selected')?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+  btn.onclick = () => { if (isOpen) close(); else openPop(); };
+  input.oninput = build;
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      const first = list.querySelector('.ssel-opt');
+      if (first) { e.preventDefault(); first.click(); }
+    } else if (e.key === 'ArrowDown') {
+      const first = list.querySelector('.ssel-opt');
+      if (first) { e.preventDefault(); first.focus(); }
+    }
+  };
+  list.addEventListener('keydown', (e) => {
+    const cur = document.activeElement;
+    if (!cur || !cur.classList.contains('ssel-opt')) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const items = [...list.querySelectorAll('.ssel-opt')];
+      const i = items.indexOf(cur);
+      const next = items[i + (e.key === 'ArrowDown' ? 1 : -1)];
+      if (next) next.focus();
+    }
+  });
+  select.addEventListener('change', sync);
+  sync();
+  return { el: wrap, sync, close };
+}
 const REF_MP_CHOICES = [
   ['', '默认（自适应）'], ['match', 'match（匹配）'], ['max', 'max（不放大）'],
   ['0.23mp', '0.23 MP'], ['0.3mp', '0.3 MP'], ['0.4mp', '0.4 MP'], ['0.5mp', '0.5 MP'],
@@ -939,7 +1078,6 @@ async function renderGallery() {
   }
   box.innerHTML = '';
   box.appendChild(el(`<div class="row" style="margin-bottom:10px"><h2 class="grow">我的项目</h2>
-    <input id="np-name" placeholder="新项目名称…" style="width:220px">
     <button class="btn ghost" id="np-import">📥 导入项目</button>
     <input id="np-importfile" type="file" accept=".zip" style="display:none">
     <button class="btn ok" id="np-create">＋ 创建新项目</button></div>`));
@@ -964,18 +1102,63 @@ async function renderGallery() {
     importBtn.disabled = false;
     importBtn.textContent = '📥 导入项目';
   };
-  box.querySelector('#np-create').onclick = async () => {
-    const inp = box.querySelector('#np-name');
-    const name = inp.value.trim() ||
-      `项目 ${new Date().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`;
-    const p = await api.createProject({ name, kind: 'video_project', clips: [], settings: {
-      checkpoint_path: '', accel_lora: null, other_loras: [],
-      scheduler: '标准 12/3', sampler: 'lcm', steps: 4,
-      ratio: '9:16', mp: 0.8, size: '480x832', frames: 73,
-      refs: { image: [], video: [], audio: [] }, prompt: '', seed: -1,
-    } });
-    inp.value = '';
-    enterProject(p.id);
+  box.querySelector('#np-create').onclick = () => {
+    const form = el(`<div class="pnew-dialog col">
+      <h3>创建新项目</h3>
+      <label for="pnew-name">项目名称</label>
+      <input id="pnew-name" type="text" maxlength="60" placeholder="例如：测试项目 或 TelaProject" autocomplete="off" spellcheck="false">
+      <div class="muted">项目卡片会显示你填写的名称；项目文件夹名自动生成为「创建日期_英文或拼音」，例如 <code>2026-12-26_telaproject</code>、<code>2026-12-26_ceshixiangmu</code>。同名项目自动加 <code>_2</code>。</div>
+      <div class="pnew-rule">项目名称不能包含 Windows 文件夹非法字符：<code>\\ / : * ? " &lt; &gt; |</code>；不能以句点结尾，也不能只输入符号。</div>
+      <div class="pnew-error" id="pnew-error" role="alert"></div>
+      <div class="row pnew-btns"><button class="btn ghost" id="pnew-cancel" type="button">取消</button><button class="btn ok" id="pnew-ok" type="button">确定</button></div>
+    </div>`);
+    openModal(form);
+    const nameInput = form.querySelector('#pnew-name');
+    const errorEl = form.querySelector('#pnew-error');
+    const okBtn = form.querySelector('#pnew-ok');
+    const cancelBtn = form.querySelector('#pnew-cancel');
+    const problem = (raw) => {
+      const name = raw.trim();
+      if (!name) return '请输入项目名称';
+      if (name.length > 60) return '项目名称最多 60 个字符';
+      if (/[<>:"/\\|?*\x00-\x1f]/.test(name)) return '项目名称不能包含：\\ / : * ? " < > |';
+      if (name.endsWith('.')) return '项目名称不能以句点结尾';
+      if (!/[A-Za-z0-9\u3400-\u9fff]/.test(name)) return '项目名称至少要包含中文、英文字母或数字';
+      return '';
+    };
+    let busy = false;
+    const submit = async () => {
+      if (busy) return;
+      const name = nameInput.value.trim();
+      const err = problem(nameInput.value);
+      errorEl.textContent = err;
+      if (err) { nameInput.focus(); return; }
+      busy = true; okBtn.disabled = true; okBtn.textContent = '创建中…';
+      try {
+        const p = await api.createProject({ name, kind: 'video_project', clips: [], settings: {
+          checkpoint_path: '', accel_lora: null, other_loras: [],
+          scheduler: '12/3', sampler: 'er_sde', steps: 10, cfg: 1,
+          custom_knots_enabled: true,
+          custom_knots: SIGMA_PRESETS.find(p => p.id === 'sigma_10')?.csv || '',
+          ratio: '9:16', mp: 0.8, size: '480x832', frames: 73,
+          refs: { image: [], video: [], audio: [] }, prompt: '', seed: -1,
+        } });
+        closeModal();
+        await enterProject(p.id);
+        toast(`项目「${p.name}」已创建`, 'ok', 3500);
+      } catch (e) {
+        errorEl.textContent = e.message || String(e);
+        busy = false; okBtn.disabled = false; okBtn.textContent = '确定';
+        nameInput.focus();
+      }
+    };
+    okBtn.onclick = submit;
+    cancelBtn.onclick = () => closeModal();
+    nameInput.onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submit(); } };
+    nameInput.oninput = () => {
+      if (errorEl.textContent) errorEl.textContent = nameInput.value.trim() ? problem(nameInput.value) : '';
+    };
+    requestAnimationFrame(() => nameInput.focus());
   };
 
   // --- gallery filters + manual sort ---
@@ -1444,7 +1627,8 @@ async function renderProject(box) {
       <h3 class="grow">模型与采样设置</h3><button class="mod-pin" type="button">📍</button></div></div>`);
   const ckSel = el('<select id="pj-ckpt" title="默认使用列表第一个模型；选择其他模型后会记住到当前项目"></select>');
   const accelSel = el('<select id="pj-accel"><option value="">不使用加速 LoRA</option></select>');
-  const otherSel = el('<select id="pj-other" multiple style="height:110px"></select>');
+  const otherSel = el('<select id="pj-other" multiple></select>');
+  let otherChoices = [];
   if (models) {
     const b = models.bundled || {};
     const ckChoices = [];
@@ -1478,10 +1662,14 @@ async function renderProject(box) {
       accelSel.appendChild(el(`<option value="${f.path}" ${s.accel_lora?.path === f.path ? 'selected' : ''}>📦 ${f.name}</option>`)));
     (models.h3_loras || []).filter(f => isAccel(f) && !(b.loras || []).some(x => x.name === f.name))
       .forEach(f => accelSel.appendChild(el(`<option value="${f.path}" ${s.accel_lora?.path === f.path ? 'selected' : ''}>${f.rel}</option>`)));
-    (models.all_loras || []).filter(f => !isAccel(f)).forEach(f =>
-      otherSel.appendChild(el(`<option value="${f.path}" ${(s.other_loras || []).some(l => l.path === f.path) ? 'selected' : ''}>${f.ascii === false ? '⚠' : ''}${f.rel}</option>`)));
+    const otherLocal = (b.loras || []).filter(f => !isAccel(f)).map(f => ({ ...f, label: `📦 ${f.name}`, local: true }));
+    const seenOther = new Set(otherLocal.map(f => String(f.path).toLowerCase()));
+    const otherExternal = (models.all_loras || []).filter(f => !isAccel(f) && !seenOther.has(String(f.path).toLowerCase()))
+      .map(f => ({ ...f, label: `${f.ascii === false ? '⚠ ' : ''}${f.rel}`, local: false }));
+    otherChoices = [...otherLocal, ...otherExternal];
   }
-  mcard.appendChild(el('<label>主模型</label>')); mcard.appendChild(ckSel);
+  const ckCombo = makeSearchSelect(ckSel, { name: '主模型', searchPlaceholder: '搜索主模型…' });
+  mcard.appendChild(el('<label>主模型</label>')); mcard.appendChild(ckCombo.el);
 
   mcard.appendChild(el('<label style="margin-top:8px">加速 LoRA（单选）+ 强度</label>'));
   accelSel.onchange = () => {
@@ -1491,7 +1679,9 @@ async function renderProject(box) {
     saveProject({ settings: s });
   };
   const accelRow = el('<div class="row"><div class="grow"></div><input type="number" id="pj-accelstr" step="0.05" min="0" max="3" title="强度 0~3" style="width:70px"></div>');
-  accelRow.querySelector('.grow').replaceWith(accelSel); accelSel.className = 'grow';
+  const accelCombo = makeSearchSelect(accelSel, { name: '加速 LoRA', searchPlaceholder: '搜索加速 LoRA…' });
+  accelCombo.el.classList.add('grow');
+  accelRow.querySelector('.grow').replaceWith(accelCombo.el);
   mcard.appendChild(accelRow);
   const accelStr = accelRow.querySelector('#pj-accelstr');
   accelStr.value = s.accel_lora?.strength ?? 1.0;
@@ -1501,11 +1691,81 @@ async function renderProject(box) {
   };
 
   mcard.appendChild(el('<label style="margin-top:10px">其它 LoRA（选择后点添加，可逐条调强度）</label>'));
+  const otherSearch = el('<input type="search" id="pj-other-search" placeholder="搜索其它 LoRA（名称 / 文件夹）…" autocomplete="off" spellcheck="false" aria-label="搜索其它 LoRA">');
+  mcard.appendChild(otherSearch);
   const otherRow = el('<div class="row lora-add-row"><div class="grow"></div><button class="btn small ghost" id="pj-otheradd">＋ 添加</button></div>');
-  otherRow.querySelector('.grow').replaceWith(otherSel); otherSel.style.height = '84px';
+  const otherPick = el('<div class="grow" style="min-width:0"></div>');
+  otherPick.appendChild(otherSel);
+  otherRow.querySelector('.grow').replaceWith(otherPick);
   mcard.appendChild(otherRow);
+  const otherMetaRow = el('<div class="row pj-other-meta"><span class="muted grow" id="pj-other-count"></span><span class="pj-other-resizer" id="pj-other-resizer" role="separator" aria-orientation="horizontal" tabindex="0" title="按住上下拖动，调整 LoRA 列表高度">↕ 拖动调整高度</span></div>');
+  mcard.appendChild(otherMetaRow);
+  const otherCount = otherMetaRow.querySelector('#pj-other-count');
+  const otherResizer = otherMetaRow.querySelector('#pj-other-resizer');
   const otherStrList = el('<div class="col" style="gap:4px;margin-top:6px"></div>');
   mcard.appendChild(otherStrList);
+
+  const otherSelected = new Set((s.other_loras || []).map(l => l.path));
+  let otherQuery = '';
+  function renderOtherOptions() {
+    const terms = otherQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const visible = otherChoices.filter(f => {
+      if (!terms.length) return true;
+      const hay = `${f.label || ''} ${f.name || ''} ${f.rel || ''} ${f.path || ''}`.toLowerCase();
+      return terms.every(t => hay.includes(t));
+    });
+    otherSel.replaceChildren();
+    for (const f of visible) {
+      const o = document.createElement('option');
+      o.value = f.path;
+      o.textContent = f.label;
+      o.title = f.path || f.label;
+      o.selected = otherSelected.has(f.path);
+      otherSel.appendChild(o);
+    }
+    otherCount.textContent = terms.length
+      ? (visible.length ? `显示 ${visible.length} / ${otherChoices.length} 项` : `没有匹配的其它 LoRA（共 ${otherChoices.length} 项）`)
+      : `本项目 ${otherChoices.filter(f => f.local).length} 项优先 · 共 ${otherChoices.length} 项`;
+  }
+  function syncOtherSelection() {
+    for (const o of otherSel.options) {
+      if (o.selected) otherSelected.add(o.value); else otherSelected.delete(o.value);
+    }
+  }
+  otherSel.onchange = syncOtherSelection;
+  otherSearch.oninput = () => {
+    syncOtherSelection();
+    otherQuery = otherSearch.value;
+    renderOtherOptions();
+  };
+  let otherH = Number(localStorage.getItem('cccOtherLoraHeight')) || 84;
+  const setOtherHeight = (h) => {
+    otherH = Math.max(56, Math.min(520, Math.round(h)));
+    otherSel.style.height = `${otherH}px`;
+  };
+  setOtherHeight(otherH);
+  otherResizer.onpointerdown = (e) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = otherSel.getBoundingClientRect().height;
+    const move = (ev) => setOtherHeight(startH + ev.clientY - startY);
+    const end = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', end);
+      window.removeEventListener('pointercancel', end);
+      try { localStorage.setItem('cccOtherLoraHeight', String(otherH)); } catch { /* */ }
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', end);
+    window.addEventListener('pointercancel', end);
+  };
+  otherResizer.onkeydown = (e) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    setOtherHeight(otherH + (e.key === 'ArrowDown' ? 16 : -16));
+    try { localStorage.setItem('cccOtherLoraHeight', String(otherH)); } catch { /* */ }
+  };
+  renderOtherOptions();
 
   function renderOtherLoras() {
     otherStrList.innerHTML = '';
@@ -1521,6 +1781,9 @@ async function renderProject(box) {
       };
       row.querySelector('.rm').onclick = () => {
         s.other_loras.splice(i, 1);
+        otherSelected.delete(l.path);
+        const opt = [...otherSel.options].find(o => o.value === l.path);
+        if (opt) opt.selected = false;
         saveProject({ settings: s });
         renderOtherLoras();
       };
@@ -1530,7 +1793,7 @@ async function renderProject(box) {
       otherStrList.appendChild(el('<div class="muted">未添加 — 上方选择后点"＋ 添加"（可多批添加）</div>'));
   }
   otherRow.querySelector('#pj-otheradd').onclick = () => {
-    const chosen = [...otherSel.selectedOptions].map(o => o.value);
+    const chosen = otherChoices.filter(f => otherSelected.has(f.path)).map(f => f.path);
     if (!chosen.length) { toast('请先在列表中选中要添加的 LoRA（可 Ctrl 多选）', 'warn'); return; }
     s.other_loras ||= [];
     for (const path of chosen) {
@@ -1567,7 +1830,7 @@ async function renderProject(box) {
       // 只在这个明确选择 V2 预设且当前正是原始 Cobijada 时，自动改到兼容副本。
       if (/Cobijada/i.test(ckSel.value || '') && !/_tela\.safetensors$/i.test(ckSel.value || '')) {
         const compat = [...ckSel.options].find(o => /Cobijada.*_tela\.safetensors$/i.test(o.value));
-        if (compat) { ckSel.value = compat.value; s.checkpoint_path = compat.value; }
+        if (compat) { ckSel.value = compat.value; s.checkpoint_path = compat.value; ckCombo.sync(); }
       }
     }
     saveProject({ settings: s });
@@ -1747,9 +2010,9 @@ async function renderProject(box) {
     const accelStrength = Math.max(0, parseFloat(accelStr.value) || 1.0);
     const prevStr = Object.fromEntries((s.other_loras || []).map(l => [l.path, l.strength]));
     s.accel_lora = accelSel.value ? { path: accelSel.value, strength: accelStrength, mode: 'branch' } : null;
-    s.other_loras = [...otherSel.selectedOptions].map(o => ({
-      path: o.value,
-      strength: prevStr[o.value] ?? 1.0,
+    s.other_loras = otherChoices.filter(f => otherSelected.has(f.path)).map(f => ({
+      path: f.path,
+      strength: prevStr[f.path] ?? 1.0,
       mode: 'branch',
     })).filter(l => !accelSel.value || l.path !== accelSel.value);
     saveProject({ settings: s });
@@ -4229,14 +4492,28 @@ async function openUpscaleModal(initialSrc = '') {
       return;
     }
     holder.innerHTML = `<div class="up-history-head">已完成的超分 <span class="muted">${relevant.length} 个 · 点击载入预览</span></div>
-      <div class="up-history-list">${relevant.map(j => `<button class="up-hitem" type="button" data-id="${j.id}">
-        <span class="up-hicon">🔬</span><span class="up-hmain"><b>${escHtml(_fileNameOf(j.params.src))}</b>
-        <small>${escHtml(_fileNameOf(j.output_path))}</small></span>
-        <span class="up-harrow">对比 →</span></button>`).join('')}</div>`;
-    holder.querySelectorAll('.up-hitem').forEach(btn => {
-      btn.onclick = () => {
-        const j = upJobs.find(x => x.id === btn.dataset.id);
-        if (!j) return;
+      <div class="up-history-list">${relevant.map(j => `<div class="up-hitem" data-id="${escHtml(j.id)}">
+        <button class="up-hitem-main" type="button" title="点击载入这组超分对比">
+          <span class="up-hthumb"><video src="${escHtml(mediaUrl(j.output_path))}#t=0.5" preload="metadata" muted playsinline aria-hidden="true"></video></span>
+          <span class="up-hmain"><b>${escHtml(_fileNameOf(j.params.src))}</b>
+          <small>${escHtml(_fileNameOf(j.output_path))}</small></span>
+          <span class="up-harrow">对比 →</span>
+        </button>
+        <button class="up-hfolder" type="button" title="打开所在文件夹并选中这个已超分文件" aria-label="打开所在文件夹并选中这个已超分文件">📁</button>
+      </div>`).join('')}</div>`;
+    holder.querySelectorAll('.up-hthumb video').forEach(v => {
+      v.addEventListener('error', () => {
+        const row = v.closest('.up-hitem');
+        if (!row) return;
+        row.classList.add('up-hmissing');
+        row.querySelector('.up-hthumb').title = '超分文件不在磁盘上或无法预览（可能已被移动 / 删除）';
+        row.querySelector('.up-hfolder').title = '超分文件不在磁盘上，无法定位';
+      }, { once: true });
+    });
+    holder.querySelectorAll('.up-hitem').forEach(row => {
+      const j = upJobs.find(x => x.id === row.dataset.id);
+      if (!j) return;
+      row.querySelector('.up-hitem-main').onclick = () => {
         const src = j.params.src;
         const w = workFor(src);
         if (w) { srcSel.value = w.path; pathIn.value = ''; }
@@ -4246,6 +4523,15 @@ async function openUpscaleModal(initialSrc = '') {
         state.outputPath = j.output_path;
         state.activeJobId = ''; state.activeJobSrc = '';
         renderPreviews(true); renderJobbar(); updateRunButton();
+      };
+      row.querySelector('.up-hfolder').onclick = async (e) => {
+        e.stopPropagation();
+        try {
+          await api.openFolder(j.output_path, false);
+          toast('已在资源管理器中打开并选中该超分文件', 'ok', 3000);
+        } catch (err) {
+          toast(`打开文件夹失败: ${err.message}`, 'err', 5000);
+        }
       };
     });
   }
