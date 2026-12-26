@@ -1,5 +1,9 @@
 # 更新日志
 
+## v0.1.5 — 2026-12-26
+
+- **修复双击「创建桌面快捷方式.bat」没有创建图标**：Windows cmd 对 LF 换行的 UTF-8 `.bat` 在 `chcp 65001` 后会截断命令（复现为 `'nd'` / `'ot'` / `'rshell.exe'` 不是内部或外部命令）。已将 `scripts/创建桌面快捷方式.bat`、`scripts/make_shortcuts.bat`、`scripts/start_webui.bat`、`scripts/install.bat` 统一改为 CRLF；并通过 `cmd.exe` 实际双击路径验证能在项目根目录和桌面生成 `Ccc Studio.lnk`、`旧WebUI.lnk`。另在解压根目录新增 `创建桌面快捷方式.bat` 入口，方便直接看到和双击。
+
 ## v0.1.4 — 2026-12-26
 
 - **超分输出归档到项目 `upscaled` 目录**：项目内发起的超分任务现在保存到 `projects/<项目>/upscaled/`，不再堆在全局 `outputs/upscaled`；即使从作品库顶层打开、没有当前 pid，只要来源视频位于某个项目内，也会自动归属该项目。已有项目下次保存/启动后的任务迁移会补建该目录。

@@ -6,7 +6,7 @@
 
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 推理引擎的本地 AI 视频创作工作台：项目工作台（Ccc Studio）+ 旧 WebUI 备用入口。生成、参考素材、实时预览、剪辑、合并、超分对比都在本地运行；不需要安装 Python/CUDA 运行环境，使用完整 Windows 包解压即可。
 
-- 当前公开版本：**v0.1.4**（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前公开版本：**v0.1.5**（见 [CHANGELOG.md](CHANGELOG.md)）
 - 仓库：<https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela>
 - 模型放置说明：[models/README.md](models/README.md)
 
@@ -16,14 +16,14 @@
 
 到仓库的 **[Releases](https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela/releases)** 页面下载：
 
-- `Ccc-Studio-Minimaxh3-Tela-v0.1.4-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
+- `Ccc-Studio-Minimaxh3-Tela-v0.1.5-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
 - 仓库源码（本页的 Code / zip）：只有程序代码、图标、启动脚本和文档，方便查看和 Review；需要自己准备运行环境。
 - 较大的运行库二进制因为 GitHub 单文件大小限制，不放进 Git，只放在 Releases。
 
 解压后建议把文件夹放在 **纯 ASCII 路径**下（例如 `D:\CCai-Minimaxh3-TeLa`；Tela 在 Windows 对非 ASCII 模型路径敏感）。不要在压缩包里直接运行。
 
 1. 按 [models/README.md](models/README.md) 下载模型，把文件放进对应的 `models/` 子目录（`diffusion_models`、`text_encoders`、`vae`、`vae_approx`、`upscale_models`、`loras`）。
-2. 双击 `scripts\创建桌面快捷方式.bat` 生成两个本地快捷方式到桌面/根目录；或者直接运行 `scripts\start_webui.bat` 打开调试控制台启动。
+2. 双击根目录或 `scripts\` 里的 `创建桌面快捷方式.bat`，生成 **Ccc Studio** 和 **旧WebUI** 两个本地快捷方式到桌面/根目录；也可以直接运行 `scripts\start_webui.bat` 打开调试控制台启动。
 3. 点 **Ccc Studio** 快捷方式打开项目工作台（`/projects.html`）。首次加载模型可能需要几分钟；首次启动不会预占全部显存。
 4. 旧 WebUI 是备用入口，部分旧功能还在整理中，日常推荐用 Ccc Studio 项目工作台。
 5. 若从终端或自动化工具启动/重启后端，建议用 `powershell -ExecutionPolicy Bypass -File scripts\start_backend_independent.ps1`：它通过 Windows WMI 启动同一个官方 launcher，后端父进程为 `WmiPrvSE.exe`，不会随调用者终端或自动化工具退出而被回收。
