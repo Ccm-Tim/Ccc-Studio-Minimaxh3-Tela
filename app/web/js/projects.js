@@ -1255,8 +1255,8 @@ async function renderGallery() {
         <div class="col" style="padding:10px;gap:4px">
           <b class="pcard-name">${escHtml(p.name)}</b>
           <span class="muted">${pj.length} 个生成视频 · ${(p.clips || []).length} 已入列</span>
-          <div class="pdates"><span title="创建时间">创建：${_galleryDateTime(p.created_at)}</span><span title="最近更新时间">更新：${_galleryDateTime(p.updated_at)}</span></div>
-          <div class="row" style="justify-content:flex-end">
+          <div class="row" style="align-items:flex-end;gap:8px">
+            <div class="pdates grow"><span title="创建时间">创建：${_galleryDateTime(p.created_at)}</span><span title="最近更新时间">更新：${_galleryDateTime(p.updated_at)}</span></div>
             <button class="btn small ghost popen" type="button" title="打开该项目文件夹" aria-label="打开项目文件夹">📁</button>
           </div>
           <div class="row pcard-actions" style="gap:6px">
