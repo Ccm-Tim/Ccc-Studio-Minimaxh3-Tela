@@ -1,5 +1,10 @@
 # 更新日志
 
+## v0.1.7 — 2026-12-27
+
+- **新增项目文件夹快捷入口**：项目卡片墙顶部「📁 打开项目目录」用于打开 `projects/` 根目录；每张项目卡片「删除项目」上方新增 📁 图标，点击打开该项目自己的文件夹（包含六个子目录和 `project.json`）。两者通过 `/api/open_folder` 调用资源管理器，不改变任何项目数据。
+- **项目导出改为完整包、导入完整还原**：以前导出只打包 `assets/refs` 与 `assets/inbox`，导致 `anchors`、`merged`、`upscaled`、`videos`、`project.json` 全部丢失。现在导出始终包含六个目录（空目录也保留）与 `assets/project.json`，且按相对路径递归打包（`videos/` 里的子目录不再被压平）；旧项目仍在 `outputs/uploads` 里被引用的参考素材也会收进 `assets/refs/`。导入时恢复六个目录和全部文件，保留嵌套层级，并重写 clip 的 `output_path`、`relay_source_path`、`settings.gen_groups.last_output_path`、`settings.merge_outdir`、`/pmedia` URL 等引用到新项目；不再无故丢弃应有的 clips。导入上限从 1GB 提升到 8GB。
+
 ## v0.1.6 — 2026-12-26
 
 - **修复「停止服务」只停引擎、WebUI 后端还在跑**：新增 `/api/service/stop`，有活动任务时 409；否则先停 Tela 引擎，等响应发出后退出 pythonw 后端。前端「停止服务」只在接口成功后提示，并显示“服务已停止”、禁用按钮，不再把只停引擎误报成整个服务已停。

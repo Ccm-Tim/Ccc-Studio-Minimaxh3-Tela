@@ -1078,9 +1078,24 @@ async function renderGallery() {
   }
   box.innerHTML = '';
   box.appendChild(el(`<div class="row" style="margin-bottom:10px"><h2 class="grow">我的项目</h2>
+    <button class="btn ghost" id="np-open-projects" title="打开 projects 文件夹（所有项目目录）">📁 打开项目目录</button>
     <button class="btn ghost" id="np-import">📥 导入项目</button>
     <input id="np-importfile" type="file" accept=".zip" style="display:none">
     <button class="btn ok" id="np-create">＋ 创建新项目</button></div>`));
+
+  const openProjectsFolder = async (pid = '') => {
+    try {
+      if (!workspaceRoot) {
+        const st = await api.getStatus();
+        workspaceRoot = String(st.workspace || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      }
+      if (!workspaceRoot) throw new Error('未获取到工作区路径');
+      await api.openFolder(`${workspaceRoot}/projects${pid ? '/' + pid : ''}`, !pid);
+    } catch (e) {
+      toast(`打开项目目录失败: ${e.message}`, 'err', 6000);
+    }
+  };
+  box.querySelector('#np-open-projects').onclick = () => openProjectsFolder();
 
   // 📥 导入项目（恢复导出包里的全部参数与素材）
   const importBtn = box.querySelector('#np-import');
@@ -1091,10 +1106,11 @@ async function renderGallery() {
     importInput.value = '';
     if (!f) return;
     importBtn.disabled = true;
-    importBtn.textContent = '导入中…';
-    try {
-      const p = await api.importProject(f);
-      toast(`项目「${p.name}」导入完成：参数与提示词已恢复，素材 ${p.imported_assets ?? 0} 个已加载` +
+      importBtn.textContent = '导入中…';
+      try {
+        const p = await api.importProject(f);
+      const importedCount = p.imported_files ?? p.imported_assets ?? 0;
+      toast(`项目「${p.name}」导入完成：参数、提示词与全部项目文件已恢复（${importedCount} 个文件）` +
         (p.imported_dropped_clips ? `；${p.imported_dropped_clips} 条生成片段记录因不含视频文件已跳过` : ''), 'ok', 9000);
       await renderGallery();
       enterProject(p.id);
@@ -1240,6 +1256,9 @@ async function renderGallery() {
           <b class="pcard-name">${escHtml(p.name)}</b>
           <span class="muted">${pj.length} 个生成视频 · ${(p.clips || []).length} 已入列</span>
           <div class="pdates"><span title="创建时间">创建：${_galleryDateTime(p.created_at)}</span><span title="最近更新时间">更新：${_galleryDateTime(p.updated_at)}</span></div>
+          <div class="row" style="justify-content:flex-end">
+            <button class="btn small ghost popen" type="button" title="打开该项目文件夹" aria-label="打开项目文件夹">📁</button>
+          </div>
           <div class="row pcard-actions" style="gap:6px">
             <button class="btn small ghost ren">改名</button>
             <button class="btn small ghost pexp" title="打包导出：全部参数设置+提示词+上传素材">⬇ 导出</button>
@@ -1254,6 +1273,10 @@ async function renderGallery() {
         const n = prompt('新名称:', p.name);
         if (n && n.trim()) { await api.saveProject(p.id, { name: n.trim() }); renderGallery(); }
       };
+      card.querySelector('.popen').onclick = (e) => {
+        e.stopPropagation();
+        openProjectsFolder(p.id);
+      };
       card.querySelector('.pexp').onclick = (e) => {
         e.stopPropagation();
         // 浏览器直接下载（后端以「导出日期_项目名.zip」命名并流式返回）
@@ -1263,7 +1286,7 @@ async function renderGallery() {
         document.body.appendChild(a);
         a.click();
         a.remove();
-        toast(`正在打包导出「${p.name}」…（含模型/采样/生成组设置与全部上传素材）`, 'ok', 6000);
+        toast(`正在打包导出「${p.name}」…（含项目全部文件：anchors / inbox / merged / refs / upscaled / videos）`, 'ok', 8000);
       };
       card.querySelector('.pdel').onclick = async (e) => {
         e.stopPropagation();

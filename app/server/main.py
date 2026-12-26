@@ -15,6 +15,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -526,11 +527,27 @@ def api_project_delete(pid: str):
 
 # --------------------------------------------------- project export/import
 
-def _export_zip(pid: str) -> Path:
-    """Build the project export archive: manifest + uploaded materials.
+_EXPORT_SUBDIRS = ("anchors", "inbox", "merged", "refs", "upscaled", "videos")
+_MAX_IMPORT_BYTES = 8 * 1024 ** 3
 
-    Layout: manifest.json (project doc) + assets/refs/… + assets/inbox/…
-    (generated videos are NOT included — only uploaded 图片/视频/音频素材).
+
+def _doc_strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            yield from _doc_strings(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from _doc_strings(value)
+
+
+def _export_zip(pid: str) -> Path:
+    """Build the project export archive: complete project folders + project doc.
+
+    Layout: manifest.json, assets.json, assets/project.json and
+    assets/{anchors,inbox,merged,refs,upscaled,videos}/ with nested paths kept.
+    Legacy references to outputs/uploads are also included under assets/refs/.
     """
     import zipfile
     doc = projects.get(pid)
@@ -541,22 +558,51 @@ def _export_zip(pid: str) -> Path:
     staging.mkdir(parents=True, exist_ok=True)
     zip_path = staging / f"export_{pid}_{int(time.time())}.zip"
     assets: list[dict] = []
+    uploads_root = (config.OUTPUTS / "uploads").resolve()
+    external: dict[Path, set[str]] = {}
+    for raw in _doc_strings(doc):
+        if "/uploads/" not in raw.replace("\\", "/"):
+            continue
+        try:
+            p = Path(raw).resolve()
+            if p.is_file() and p.is_relative_to(uploads_root):
+                external.setdefault(p, set()).add(raw)
+        except (OSError, ValueError):
+            continue
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         manifest = {"app": "ccc-project-studio", "version": 1,
                     "exported_at": time.time(), "old_pid": pid, "project": doc}
         zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
-        for sub in ("refs", "inbox"):
+        for sub in _EXPORT_SUBDIRS:
             d = folder / sub
+            zf.writestr(f"assets/{sub}/", b"")
             if not d.is_dir():
                 continue
             for f in sorted(d.rglob("*")):
                 if not f.is_file():
                     continue
-                arc = f"assets/{sub}/{f.name}"
+                rel = f.relative_to(d).as_posix()
+                arc = f"assets/{sub}/{rel}"
                 zf.write(f, arc)
                 assets.append({"zip": arc, "sub": sub,
-                               "orig_path": str(f).replace("\\", "/"),
-                               "url": f"/pmedia/{pid}/{sub}/{f.name}"})
+                               "rel": rel, "orig_path": f.as_posix(),
+                               "url": "/pmedia/" + quote(f"{pid}/{sub}/{rel}")})
+        used = {a["zip"] for a in assets}
+        for p in sorted(external, key=lambda x: x.as_posix().lower()):
+            name = p.name
+            arc = f"assets/refs/{name}"
+            if arc in used:
+                n = 2
+                while f"assets/refs/{p.stem}_{n}{p.suffix}" in used:
+                    n += 1
+                name = f"{p.stem}_{n}{p.suffix}"
+                arc = f"assets/refs/{name}"
+            zf.write(p, arc)
+            assets.append({"zip": arc, "sub": "refs", "rel": name,
+                           "orig_path": p.as_posix(),
+                           "url": "/media/uploads/" + quote(name), "legacy": True})
+            used.add(arc)
+        zf.writestr("assets/project.json", json.dumps(doc, indent=2, ensure_ascii=False))
         zf.writestr("assets.json", json.dumps(assets, indent=2, ensure_ascii=False))
     return zip_path
 
@@ -589,7 +635,7 @@ def _cleanup_file(p: Path) -> None:
 @app.post("/api/projects_import")
 async def api_project_import(file: UploadFile = File(...)):
     """Restore a project from an export zip: new project id, parameters,
-    prompts and uploaded materials fully restored (materials copied back into
+    prompts and all project folders fully restored (files copied back into
     the new project folder, all path references rewritten)."""
     import zipfile
     import shutil
@@ -600,10 +646,10 @@ async def api_project_import(file: UploadFile = File(...)):
     with tmp.open("wb") as out:
         while chunk := await file.read(1 << 20):
             size += len(chunk)
-            if size > 1024 * 1024 * 1024:
+            if size > _MAX_IMPORT_BYTES:
                 out.close()
                 _cleanup_file(tmp)
-                raise HTTPException(413, "import file too large (1GB limit)")
+                raise HTTPException(413, "import file too large (8GB limit)")
             out.write(chunk)
     try:
         try:
@@ -632,16 +678,48 @@ async def api_project_import(file: UploadFile = File(...)):
             # restore materials into the new project folder
             path_map: dict[str, str] = {}
             url_map: dict[str, str] = {}
+            imported_files = 0
+            allowed_subs = {"anchors", "inbox", "merged", "refs", "upscaled", "videos"}
             for a in assets:
-                if a.get("zip") not in names:
+                zname = str(a.get("zip") or "")
+                if zname not in names:
                     continue
                 sub = a.get("sub", "refs")
-                dest = projects.asset_dir(pid, sub) / Path(a["zip"]).name
-                with zf.open(a["zip"]) as src, dest.open("wb") as out:
+                if sub not in allowed_subs:
+                    continue
+                rel = str(a.get("rel") or "").replace("\\", "/")
+                if not rel:
+                    prefix = f"assets/{sub}/"
+                    rel = zname[len(prefix):] if zname.startswith(prefix) else Path(zname).name
+                parts = [x for x in rel.split("/") if x not in ("", ".")]
+                if not parts or ".." in parts or any(":" in x for x in parts):
+                    continue
+                base = projects.asset_dir(pid, sub)
+                dest = base.joinpath(*parts)
+                try:
+                    dest.resolve().relative_to(base.resolve())
+                except (OSError, ValueError):
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(zname) as src, dest.open("wb") as out:
                     shutil.copyfileobj(src, out)
-                path_map[a.get("orig_path", "")] = str(dest).replace("\\", "/")
+                imported_files += 1
+                norm_dest = str(dest).replace("\\", "/")
+                orig = a.get("orig_path") or ""
+                if orig:
+                    path_map[orig] = norm_dest
+                    alt = orig.replace("\\", "/")
+                    path_map.setdefault(alt, norm_dest)
+                    path_map.setdefault(alt.replace("/", "\\"), norm_dest)
+                new_url = f"/pmedia/{pid}/{sub}/" + "/".join(quote(x) for x in parts)
                 if a.get("url"):
-                    url_map[a["url"]] = f"/pmedia/{pid}/{sub}/{dest.name}"
+                    url_map[a["url"]] = new_url
+                if a.get("legacy"):
+                    fname = Path(orig or zname).name
+                    url_map.setdefault(f"/media/uploads/{fname}", new_url)
+                    url_map.setdefault(f"/media/uploads/{quote(fname)}", new_url)
+            old_folder = (projects.REG / old_pid).resolve().as_posix() if old_pid else ""
+            new_folder = (projects.REG / pid).resolve().as_posix()
 
             def rewrite(obj):
                 if isinstance(obj, dict):
@@ -653,6 +731,10 @@ async def api_project_import(file: UploadFile = File(...)):
                         return path_map[obj]
                     if obj in url_map:
                         return url_map[obj]
+                    if old_folder and old_folder != new_folder and obj.startswith(old_folder + "/"):
+                        return new_folder + obj[len(old_folder):]
+                    if old_pid and old_pid != pid:
+                        obj = obj.replace(f"/pmedia/{old_pid}/", f"/pmedia/{pid}/")
                     return obj
                 return obj
 
@@ -683,6 +765,7 @@ async def api_project_import(file: UploadFile = File(...)):
             out = projects.get(pid) or new
             out["imported_dropped_clips"] = dropped
             out["imported_assets"] = len(assets)
+            out["imported_files"] = imported_files
             return out
     finally:
         _cleanup_file(tmp)

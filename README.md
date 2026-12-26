@@ -6,7 +6,7 @@
 
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 推理引擎的本地 AI 视频创作工作台：项目工作台（Ccc Studio）+ 旧 WebUI 备用入口。生成、参考素材、实时预览、剪辑、合并、超分对比都在本地运行；不需要安装 Python/CUDA 运行环境，使用完整 Windows 包解压即可。
 
-- 当前公开版本：**v0.1.6**（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前公开版本：**v0.1.7**（见 [CHANGELOG.md](CHANGELOG.md)）
 - 仓库：<https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela>
 - 模型放置说明：[models/README.md](models/README.md)
 
@@ -16,7 +16,7 @@
 
 到仓库的 **[Releases](https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela/releases)** 页面下载：
 
-- `Ccc-Studio-Minimaxh3-Tela-v0.1.6-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
+- `Ccc-Studio-Minimaxh3-Tela-v0.1.7-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
 - 仓库源码（本页的 Code / zip）：只有程序代码、图标、启动脚本和文档，方便查看和 Review；需要自己准备运行环境。
 - 较大的运行库二进制因为 GitHub 单文件大小限制，不放进 Git，只放在 Releases。
 
@@ -74,6 +74,8 @@ models/
 ## 主要功能
 
 - **项目卡片墙**：新建、进入、导入/导出项目；项目参数自动保存，也可 Ctrl+S；卡片拖动排序、搜索、创建/更新时间筛选与排序。
+- **完整项目导出/导入**：导出 ZIP 的 `assets/` 包含 `anchors/`、`inbox/`、`merged/`、`refs/`、`upscaled/`、`videos/` 六个目录和 `project.json`，视频/图片等文件的子目录层级原样保留；导入时全部恢复，并把 clips、生成组、合并输出目录及 `/pmedia` URL 改写到新项目，旧的 `outputs/uploads` 参考素材也会一并带入 `refs/`。
+- **项目文件夹快捷入口**：项目卡片墙右上角「📁 打开项目目录」打开 `projects/` 根目录；每张项目卡片「删除项目」上方的 📁 按钮直接打开该项目文件夹（显示 `anchors`、`inbox`、`merged`、`refs`、`upscaled`、`videos` 与 `project.json`）。
 - **创建项目与文件夹命名**：点「＋ 创建新项目」先在弹框中填写项目名称，确定后才进入项目；中文标题保持中文显示，文件夹名用「创建日期_英文/拼音」（如 `2026-12-26_ceshixiangmu`），非法 Windows 字符会被提示并阻止创建，同名自动追加 `_2`。旧项目的 `proj_…` 编号继续兼容。
 - **新项目默认采样**：新建项目默认 `K采样器 er_sde`、CFG `1`，并勾选「自定义采样曲线」预设 `4 · 10步 Sigmas（吃猪侠）`（Steps 由 Sigma 点数自动显示 10）；已有项目不会被改写。
 - **调度器 beta57 修正**：`beta57` 现在按 ComfyUI/RES4LYF 的 `beta_scheduler(alpha=0.5, beta=0.7)` 生成（旧版误用对称 Beta(0.57,0.57)，会导致去噪不足、画面发软）。Ccc 直接换算为 Tela `knots`，不经过 ComfyUI 的 `model_sampling` 离散取整；H3 渐进 V2 是独立的 15 步预设，不受影响。
