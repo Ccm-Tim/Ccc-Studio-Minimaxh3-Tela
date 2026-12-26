@@ -4314,7 +4314,7 @@ async function openUpscaleModal(initialSrc = '') {
     <div class="up-head row">
       <div class="grow"><div class="up-kicker">TELA UPSCALE · AI 视频放大</div>
         <h2>🔬 超分对比 — RelayVSR / SeedVR2</h2>
-        <div class="muted">选择作品 → 开始超分 → 在本窗口直接对比原片与超分结果。超分输出保存在 outputs/upscaled。</div></div>
+        <div class="muted">选择作品 → 开始超分 → 在本窗口直接对比原片与超分结果。有当前项目时，超分输出保存在项目的 upscaled 目录；项目外的来源保存在 outputs/upscaled。</div></div>
       <button class="up-close" type="button" title="关闭">✕</button>
     </div>
     <div class="up-form card col">
@@ -4398,7 +4398,7 @@ async function openUpscaleModal(initialSrc = '') {
   const workFor = (p) => works.find(w => key(w.path) === key(p));
   const urlFor = (p) => workFor(p)?.url || _upscalePreviewUrl(p);
   const doneForSource = (src) => upJobs.filter(j => j.type === 'upscale' && j.status === 'done' &&
-    j.output_path && _samePath(j.params?.src, src)).sort((a, b) => (b.ended_at || 0) - (a.ended_at || 0));
+    j.output_path && j.output_exists !== false && _samePath(j.params?.src, src)).sort((a, b) => (b.ended_at || 0) - (a.ended_at || 0));
   const activeForSource = (src) => upJobs.find(j => j.type === 'upscale' &&
     ['queued', 'running'].includes(j.status) && _samePath(j.params?.src, src));
 
@@ -4435,7 +4435,7 @@ async function openUpscaleModal(initialSrc = '') {
     const ou = out ? mediaUrl(out) : '';
     const left = state.origUrl
       ? `<video id="up-va" controls muted playsinline preload="metadata" loop src="${escHtml(state.origUrl)}"></video>`
-      : `<div class="up-no-video"><div>🎞️</div><b>此路径无法内嵌预览原片</b><span class="muted">请检查文件是否存在且为浏览器支持的视频格式；仍可点击「开始超分」，结果输出在 outputs/upscaled。</span></div>`;
+      : `<div class="up-no-video"><div>🎞️</div><b>此路径无法内嵌预览原片</b><span class="muted">请检查文件是否存在且为浏览器支持的视频格式；仍可点击「开始超分」，结果输出在当前项目的 upscaled 目录。</span></div>`;
     const right = ou
       ? `<video id="up-vb" controls muted playsinline preload="metadata" loop src="${escHtml(ou)}"></video>
          <button class="btn small ghost up-open-dir" type="button" title="在资源管理器中打开超分视频保存所在文件夹">📂 打开输出文件夹</button>`
@@ -4481,7 +4481,7 @@ async function openUpscaleModal(initialSrc = '') {
   }
   function renderHistory() {
     const holder = box.querySelector('#up-history');
-    const relevant = upJobs.filter(j => j.type === 'upscale' && j.status === 'done' && j.output_path && j.params?.src)
+    const relevant = upJobs.filter(j => j.type === 'upscale' && j.status === 'done' && j.output_path && j.output_exists !== false && j.params?.src)
       .filter(j => !pid || j.params?.project_id === pid || workKeys.has(key(j.params?.src)) || workKeys.has(key(j.output_path)))
       .sort((a, b) => (b.ended_at || 0) - (a.ended_at || 0));
     const sig = relevant.map(j => `${j.id}:${j.updated_at || ''}`).join('|');

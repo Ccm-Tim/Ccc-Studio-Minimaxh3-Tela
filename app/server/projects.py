@@ -7,7 +7,8 @@ Layout (new projects):
     ├─ inbox/           上传的外部视频（参与裁剪/合并的素材片段）
     ├─ anchors/         每次接力渲染生成的 22 帧尾锚片（派生文件）
     ├─ videos/          本项目生成的视频
-    └─ merged/          合并输出的成片
+    ├─ merged/          合并输出的成片
+    └─ upscaled/        本项目的超分输出
 
 Legacy flat layout (projects/<pid>.json) is still readable and is migrated
 into the folder layout the first time it is updated.
@@ -26,7 +27,7 @@ from . import config
 
 REG = config.PROJECTS_DIR  # projects/
 
-_SUBDIRS = ("refs", "inbox", "anchors", "videos", "merged")
+_SUBDIRS = ("refs", "inbox", "anchors", "videos", "merged", "upscaled")
 
 
 def _folder(pid: str) -> Path:
@@ -56,7 +57,7 @@ def _read(pid: str) -> dict | None:
 
 
 def asset_dir(pid: str, kind: str) -> Path:
-    """Return (and create) a project asset dir: refs|inbox|anchors|videos|merged."""
+    """Return (and create) a project asset dir: refs|inbox|anchors|videos|merged|upscaled."""
     d = _folder(pid) / kind
     d.mkdir(parents=True, exist_ok=True)
     return d

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import queue as pyqueue
 import secrets
+import shutil
 import threading
 import time
 import uuid
@@ -87,7 +88,17 @@ def get_job(job_id: str) -> dict | None:
 
 def list_jobs() -> list[dict]:
     with _lock:
-        return [dict(_JOBS[jid]) for jid in reversed(_ORDER)]
+        out = [dict(_JOBS[jid]) for jid in reversed(_ORDER)]
+    # The upscale history must not advertise files that were moved or deleted.
+    # Cheap stat on done upscale jobs; server-side check keeps media roots local.
+    for job in out:
+        if job.get("type") == "upscale" and job.get("status") == "done":
+            out_path = job.get("output_path") or ""
+            try:
+                job["output_exists"] = bool(out_path) and Path(out_path).is_file()
+            except OSError:
+                job["output_exists"] = False
+    return out
 
 
 def subscribe(job_id: str | None, cb) -> None:
@@ -130,6 +141,17 @@ def create_job(jtype: str, title: str, params: dict) -> dict:
                "chain": config.MERGED_DIR}[jtype]
     # project jobs live inside the project folder (videos/ merged/)
     p_id = params.get("project_id")
+    if not p_id and jtype == "upscale":
+        # The gallery-level upscale modal has no pid. If its chosen source is
+        # inside a project's folder, that project still owns the new result.
+        try:
+            from . import projects as _projects
+            rel = Path(params.get("src", "")).resolve().relative_to(config.PROJECTS_DIR.resolve())
+            if rel.parts and _projects.get(rel.parts[0]):
+                p_id = rel.parts[0]
+                params["project_id"] = p_id
+        except Exception:
+            pass
     if p_id:
         try:
             from . import projects as _projects
@@ -138,6 +160,8 @@ def create_job(jtype: str, title: str, params: dict) -> dict:
                     out_dir = _projects.asset_dir(p_id, "merged")
                 elif jtype == "render":
                     out_dir = _projects.asset_dir(p_id, "videos")
+                elif jtype == "upscale":
+                    out_dir = _projects.asset_dir(p_id, "upscaled")
         except Exception:
             pass
     # custom output directory (explicit override, e.g. user-typed export path)
@@ -257,6 +281,56 @@ def recover_on_boot() -> None:
             if jid not in _JOBS:
                 _JOBS[jid] = job
                 _ORDER.append(jid)
+    migrate_legacy_upscale_outputs()
+
+
+def migrate_legacy_upscale_outputs() -> None:
+    """Move persisted upscale outputs from outputs/upscaled into the project.
+
+    Runs at startup. Only moves files with a known project id and an intact
+    output file; missing files stay as records (hidden by output_exists)."""
+    try:
+        from . import projects as _projects
+        for jid in list(_ORDER):
+            with _lock:
+                job = _JOBS.get(jid)
+                if not job:
+                    continue
+                job = dict(job)
+            if job.get("type") != "upscale" or job.get("status") != "done":
+                continue
+            pid = (job.get("params") or {}).get("project_id")
+            out = job.get("output_path") or ""
+            if not pid or not out or not _projects.get(pid):
+                continue
+            try:
+                src = Path(out)
+                if not src.is_file():
+                    continue
+                dest_dir = _projects.asset_dir(pid, "upscaled")
+                try:
+                    src.resolve().relative_to(dest_dir.resolve())
+                    continue
+                except ValueError:
+                    pass
+                dest = dest_dir / src.name
+                if dest.exists():
+                    stem, suffix = dest.stem, dest.suffix
+                    n = 2
+                    while dest.exists():
+                        dest = dest_dir / f"{stem}_{n}{suffix}"
+                        n += 1
+                shutil.move(str(src), str(dest))
+                with _lock:
+                    live = _JOBS.get(jid)
+                    if live:
+                        live["output_path"] = str(dest).replace("\\", "/")
+                        live["target"] = str(dest)
+                        _persist(live)
+            except Exception as exc:
+                print(f"[jobs] migrate upscale output failed for {jid}: {exc}")
+    except Exception as exc:
+        print(f"[jobs] upscale output migration skipped: {exc}")
 
 
 # --------------------------------------------------------------- worker

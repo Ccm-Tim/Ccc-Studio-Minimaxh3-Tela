@@ -948,7 +948,7 @@ def api_open_folder(body: dict):
         doc = projects.get(pid)
         if not doc:
             raise HTTPException(404, "project not found")
-        if kind not in ("refs", "inbox", "videos", "merged"):
+        if kind not in ("refs", "inbox", "videos", "merged", "upscaled"):
             raise HTTPException(400, "bad asset kind")
         p = projects.asset_dir(pid, kind)   # 不存在则创建
     else:
