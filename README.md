@@ -6,7 +6,7 @@
 
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 推理引擎的本地 AI 视频创作工作台：项目工作台（Ccc Studio）+ 旧 WebUI 备用入口。生成、参考素材、实时预览、剪辑、合并、超分对比都在本地运行；不需要安装 Python/CUDA 运行环境，使用完整 Windows 包解压即可。
 
-- 当前公开版本：**v0.1.1**（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前公开版本：**v0.1.2**（见 [CHANGELOG.md](CHANGELOG.md)）
 - 仓库：<https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela>
 - 模型放置说明：[models/README.md](models/README.md)
 
@@ -16,7 +16,7 @@
 
 到仓库的 **[Releases](https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela/releases)** 页面下载：
 
-- `Ccc-Studio-Minimaxh3-Tela-v0.1.1-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
+- `Ccc-Studio-Minimaxh3-Tela-v0.1.2-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
 - 仓库源码（本页的 Code / zip）：只有程序代码、图标、启动脚本和文档，方便查看和 Review；需要自己准备运行环境。
 - 较大的运行库二进制因为 GitHub 单文件大小限制，不放进 Git，只放在 Releases。
 
