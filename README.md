@@ -6,7 +6,7 @@
 
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 推理引擎的本地 AI 视频创作工作台：项目工作台（Ccc Studio）+ 旧 WebUI 备用入口。生成、参考素材、实时预览、剪辑、合并、超分对比都在本地运行；不需要安装 Python/CUDA 运行环境，使用完整 Windows 包解压即可。
 
-- 当前公开版本：**v0.1.7**（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前公开版本：**v0.1.8**（见 [CHANGELOG.md](CHANGELOG.md)）
 - 仓库：<https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela>
 - 模型放置说明：[models/README.md](models/README.md)
 
@@ -16,7 +16,7 @@
 
 到仓库的 **[Releases](https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela/releases)** 页面下载：
 
-- `Ccc-Studio-Minimaxh3-Tela-v0.1.7-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
+- `Ccc-Studio-Minimaxh3-Tela-v0.1.8-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
 - 仓库源码（本页的 Code / zip）：只有程序代码、图标、启动脚本和文档，方便查看和 Review；需要自己准备运行环境。
 - 较大的运行库二进制因为 GitHub 单文件大小限制，不放进 Git，只放在 Releases。
 
@@ -84,6 +84,7 @@ models/
 - **模型设置安全应用**：「应用模型设置」只在 checkpoint/LoRA 组合真的变化且没有运行中/排队任务时才重启 Tela；仅改调度器、steps、CFG、K采样器等不会重启。有任务时只保存设置，不打断当前任务，下一次生成前自动切换模型组合；Tela 任务丢失时会立即报错，不再假运行约 30 分钟。
 - **停止服务**：顶栏「停止服务」会先停 Tela 引擎，再退出整个 WebUI 后端（pythonw 监听端口一并关闭）；有活动任务时会拒绝停止并提示先取消/等待。之后要重新使用，双击 Ccc Studio 快捷方式即可。
 - **模型 / LoRA 选择可搜索**：主模型和加速 LoRA 的原生下拉升级为带搜索框的浮层，可按名称或路径筛选；点三角展开，点击选项生效。其它 LoRA 同样带搜索框，本项目 `models/loras` 中的条目优先并带 📦 图标，列表底部手柄可上下拖动调整高度并按浏览器记住。
+- **加速 LoRA 自动识别**：先看相对路径中是否有名为 `accel`（或“加速”）的目录，再看文件名是否含 `accel / turbo / dmad / lightx2v / hyperflow / taomate / pika / pdmd`。放在 `models/loras/accel/` 下的中文命名 LoRA 无需改文件名就会归入“加速 LoRA”；普通 LoRA 留在其它 LoRA 列表。
 - **1.6 MP 分辨率档**：H3 常用分辨率新增 16:9 `1696×960` 和 9:16 `960×1696`（均满足 32 像素对齐）；「按比例与 MP 自适应」也可选 `1.6 MP`。
 - **采样参数同组编辑**：模型设置里 `K采样器 / steps / CFG` 同一行，`Shift` 的常用预设下拉和自定义输入框并排；CFG 可填 1.0 等数值并真正提交（>1 需配负向词）；Shift 预设为 `标准 12/3 / 轻快 6/3 / 平滑 15/3 / 电影感 17/3`，仅在调度器预设为空且未勾选自定义 Sigma 时生效。下方「怎么设置？」可折叠，展开显示 Tela 默认 Pika H3 Flex（lcm/6步/CFG1）、DMAD 8-step（lcm/8步/CFG1/Shift12/2）、LightX2V Turbo Ref2VA v1.0 768p（euler/8步/CFG1/Shift6/3）三套配方。
 - **自动输出命名**：新视频/图片默认保存为 `H3CSVideoYYYY-MM-DD-NN.mp4` / `H3CSImageYYYY-MM-DD-NN.png`（如 `H3CSVideo2026-12-25-01.mp4`）。任务队列弹窗顶部可开关自动命名、修改视频/图片前缀并实时预览；编号入队时预占并持久化，每日从 01 开始，并发/重启不重名，旧作品不改名。

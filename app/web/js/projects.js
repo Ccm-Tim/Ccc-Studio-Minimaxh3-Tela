@@ -1680,14 +1680,27 @@ async function renderProject(box) {
     } else {
       ckSel.appendChild(el('<option value="">未发现可用主模型</option>'));
     }
-    const isAccel = (f) => /accel|turbo|dmad|lightx2v|hyperflow|taomate|pika|pdmd/i.test(f.name);
-    (b.loras || []).filter(f => isAccel(f)).forEach(f =>
+    const isAccelFolder = (f) => {
+      const relDir = String(f.rel || f.name || '').replace(/\\/g, '/').split('/').slice(0, -1);
+      return relDir.some(p => /^(accel|加速)$/i.test(p));
+    };
+    const isAccelName = (f) => /accel|turbo|dmad|lightx2v|hyperflow|taomate|pika|pdmd/i.test(f.name || '');
+    const isAccel = (f) => isAccelFolder(f) || isAccelName(f);
+    const accelLocal = (b.loras || []).filter(f => isAccel(f));
+    const accelPaths = new Set(accelLocal.map(f => String(f.path).toLowerCase()));
+    const accelNames = new Set(accelLocal.map(f => String(f.name).toLowerCase()));
+    accelLocal.forEach(f =>
       accelSel.appendChild(el(`<option value="${f.path}" ${s.accel_lora?.path === f.path ? 'selected' : ''}>📦 ${f.name}</option>`)));
-    (models.h3_loras || []).filter(f => isAccel(f) && !(b.loras || []).some(x => x.name === f.name))
-      .forEach(f => accelSel.appendChild(el(`<option value="${f.path}" ${s.accel_lora?.path === f.path ? 'selected' : ''}>${f.rel}</option>`)));
+    const accelExternalPool = [...(models.h3_loras || []), ...(models.all_loras || []).filter(isAccelFolder)];
+    const accelExternal = [...new Map(accelExternalPool.map(f => [String(f.path).toLowerCase(), f])).values()]
+      .filter(f => isAccel(f) && !accelPaths.has(String(f.path).toLowerCase()) && !accelNames.has(String(f.name).toLowerCase()));
+    accelExternal.forEach(f => {
+      accelNames.add(String(f.name).toLowerCase());
+      accelSel.appendChild(el(`<option value="${f.path}" ${s.accel_lora?.path === f.path ? 'selected' : ''}>${f.rel}</option>`));
+    });
     const otherLocal = (b.loras || []).filter(f => !isAccel(f)).map(f => ({ ...f, label: `📦 ${f.name}`, local: true }));
     const seenOther = new Set(otherLocal.map(f => String(f.path).toLowerCase()));
-    const otherExternal = (models.all_loras || []).filter(f => !isAccel(f) && !seenOther.has(String(f.path).toLowerCase()))
+    const otherExternal = (models.all_loras || []).filter(f => !isAccel(f) && !seenOther.has(String(f.path).toLowerCase()) && !accelNames.has(String(f.name).toLowerCase()))
       .map(f => ({ ...f, label: `${f.ascii === false ? '⚠ ' : ''}${f.rel}`, local: false }));
     otherChoices = [...otherLocal, ...otherExternal];
   }

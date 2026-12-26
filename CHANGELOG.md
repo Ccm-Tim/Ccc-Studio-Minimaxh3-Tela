@@ -1,5 +1,9 @@
 # 更新日志
 
+## v0.1.8 — 2026-12-27
+
+- **加速 LoRA 识别加入文件夹依据**：以前只按文件名正则 `accel|turbo|dmad|lightx2v|hyperflow|taomate|pika|pdmd` 判定，放在 `models/loras/accel/` 下但文件名是中文的 LoRA 会漏到普通 LoRA 列表。现在先看相对路径的任一目录是否为 `accel` 或 `加速`，再按原文件名关键词兜底；外部 LoRA 仍限制为 H3 候选或明确位于加速目录的文件，并按路径/名称去重，避免把 Flux/Wan 等无关 `turbo` LoRA 混入。因此 `4-6步电影高清化-v21.safetensors` 会显示为加速 LoRA，外部 `loras/accel/` 中不带 h3/minimax 名称的文件也不会漏。
+
 ## v0.1.7 — 2026-12-27
 
 - **新增项目文件夹快捷入口**：项目卡片墙顶部「📁 打开项目目录」用于打开 `projects/` 根目录；每张项目卡片「删除项目」上方新增 📁 图标（与更新时间同一行、右对齐），点击打开该项目自己的文件夹（包含六个子目录和 `project.json`）。两者通过 `/api/open_folder` 调用资源管理器，不改变任何项目数据。
