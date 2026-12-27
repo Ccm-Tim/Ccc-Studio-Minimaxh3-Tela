@@ -445,6 +445,9 @@ let queueAutoFree = false;
 let outputNaming = { enabled: true, video_prefix: 'H3CSVideo', image_prefix: 'H3CSImage' };
 let _clipsSig = '';    // 片段列表数据签名：轮询时没变化就不重建 DOM（防缩略图闪烁）
 let _queueSig = '';    // 队列面板数据签名：同上
+let _jobTipId = '';
+let _jobTipAnchor = null;
+let _jobTipBox = null;
 const GALLERY_SORT_KEY = 'ccc.studio.gallery_sort';
 const GALLERY_SORTS = ['manual', 'name', 'created', 'updated'];
 let galleryProjects = [];
@@ -1911,12 +1914,12 @@ async function renderProject(box) {
     const fixedV2 = !customOn && preset === 'h3_progressive_v2';
     const shift = shiftInput.value.trim() || '12/3';
     const shiftText = SCHED_OPTS.find(o => o.v === shift)?.t || shift;
-    const presetUsesShift = !customOn && ['simple', 'karras', 'exponential', 'beta57', 'beta'].includes(preset);
+    const presetUsesShift = ['simple', 'karras', 'exponential', 'beta57', 'beta'].includes(preset);
     schedPreset.querySelector('select').disabled = customOn;
-    shiftInput.disabled = customOn;
-    shiftCommon.disabled = customOn;
-    shiftField.style.opacity = ((preset && !presetUsesShift) || customOn) ? '.55' : '';
-    shiftField.title = customOn ? '已勾选自定义采样曲线，当前被覆盖。'
+    shiftInput.disabled = false;
+    shiftCommon.disabled = false;
+    shiftField.style.opacity = (!customOn && preset && !presetUsesShift) ? '.55' : '';
+    shiftField.title = customOn ? '自定义 Sigma 决定视频 sigma；Shift 的视频/音频仍用于音频映射（与 ComfyUI MiniMaxH3SigmaShift 一致）。'
       : presetUsesShift ? '当前调度器预设按 Shift 的视频值换算 ComfyUI 等价 sigma 曲线。'
       : preset ? '当前被调度器预设覆盖，不参与采样。把调度器预设改回「默认（shift 曲线）」后此选项才生效。' : '';
     schedModeNote.style.color = (preset || customOn) ? 'var(--warn)' : '';
@@ -1932,7 +1935,7 @@ async function renderProject(box) {
       const ck = _parseCustomKnots(s.custom_knots);
       if (stepInput) stepInput.value = ck.ok ? ck.steps : '';
       schedModeNote.textContent = ck.ok
-        ? `当前生效：自定义采样曲线（${ck.steps} 步）→ 提交 knots sigma 序列；调度器预设与 Shift 均被忽略。`
+        ? `当前生效：自定义采样曲线（${ck.steps} 步）→ 视频 sigma 用 knots；Shift「${shiftText}」仍用于音频映射（与 ComfyUI 一致），不会重算你的视频 sigma。`
         : `已勾选自定义采样曲线，但当前无效：${ck.error}。修正前无法提交；取消勾选则使用上面的调度器预设。`;
       knotsHelp.textContent = `已启用：${KNOTS_HELP}`;
       return;
@@ -2032,7 +2035,7 @@ async function renderProject(box) {
         </div>
       </div>
       <div class="pj-help-params"><b>参数：</b>采样器 = 每步去噪走法；步数 = 迭代次数；CFG = 提示词引导强度（1.0 常用，&gt;1 需要负向词）；Shift = 视频/音频的时间分配。</div>
-      <div class="pj-help-note">ComfyUI 式预设（simple / karras / exponential / beta57 / beta）按当前 Shift 视频值换算（与 ComfyUI 的 MiniMaxH3SigmaShift 一致）；Simple Shift6 固定 shift=6，H3 渐进 V2 为固定 15 步曲线；自定义 Sigma 会覆盖 Shift。</div>
+      <div class="pj-help-note">ComfyUI 式预设（simple / karras / exponential / beta57 / beta）按当前 Shift 视频值换算（与 ComfyUI 的 MiniMaxH3SigmaShift 一致）；Simple Shift6 固定 shift=6，H3 渐进 V2 为固定 15 步曲线；自定义 Sigma 决定视频 sigma，但 Shift 仍用于音频映射（与 ComfyUI 一致）。</div>
     </div>
   </details>`);
   mcard.appendChild(help);
@@ -2784,7 +2787,7 @@ function buildGroupParams(g) {
     params.relay_source = g.relay_video?.path || '';
   }
   if (refs.length) params.refs = refs;
-  // 调度来源：勾选自定义曲线时完全覆盖调度器预设与 shift；否则由预设换算。
+  // 调度来源：自定义曲线固定视频 sigma；Shift 仍用于音频映射（与 ComfyUI SigmaShift 一致）。
   const useCustomKnots = !!s.custom_knots_enabled;
   let knots = null;
   if (useCustomKnots) {
@@ -2797,9 +2800,9 @@ function buildGroupParams(g) {
   if (knots) {
     params.knots = knots;
     params.steps = knots.split(',').length - 1;
-    // Shift 的 video 值已用于换算 knots；audio 值仍需随请求传给 Tela。
-    // Fixed-curve presets (simple_shift6 / H3 V2) and custom Sigma override Shift.
-    const shiftAwarePreset = !useCustomKnots && ['simple', 'karras', 'exponential', 'beta57', 'beta'].includes(s.scheduler_preset);
+    // ComfyUI 式预设用 video Shift 换算 knots；custom sigma 不被 Shift 重算。
+    // 两者都继续发送 Shift 给 Tela 做 audio 映射；fixed-curve presets（simple_shift6 / H3 V2）覆盖 Shift。
+    const shiftAwarePreset = useCustomKnots || ['simple', 'karras', 'exponential', 'beta57', 'beta'].includes(s.scheduler_preset);
     if (!shiftAwarePreset) delete params.shift;
   }
   // Snapshot fields that are otherwise only ambient project settings. They
@@ -3305,6 +3308,68 @@ function renderNamingPanel(host) {
   sync();
 }
 
+function _hideJobTip() {
+  _jobTipId = '';
+  _jobTipAnchor = null;
+  if (_jobTipBox) _jobTipBox.hidden = true;
+}
+
+function _placeJobTip() {
+  if (!_jobTipBox || !_jobTipAnchor) return;
+  const r = _jobTipAnchor.getBoundingClientRect();
+  const w = _jobTipBox.offsetWidth, h = _jobTipBox.offsetHeight;
+  let left = Math.min(r.left, innerWidth - w - 8);
+  let top = r.bottom + 8;
+  if (top + h > innerHeight - 8) top = Math.max(8, r.top - h - 8);
+  _jobTipBox.style.left = `${Math.max(8, left)}px`;
+  _jobTipBox.style.top = `${Math.max(8, Math.min(top, innerHeight - h - 8))}px`;
+}
+
+function _jobParamTip(j) {
+  if (!j || j.type !== 'render') return '';
+  const p = j.params || {}, gm = p.generation_meta || {};
+  const size = p.size || '';
+  const ratio = gm.ratio || (size ? nearestRatioKey(size) : '') || '未记录';
+  const fps = Number(gm.fps) || 24;
+  const seconds = p.seconds != null ? Number(p.seconds)
+    : (Number.isFinite(Number(p.frames)) ? Number(p.frames) / fps : null);
+  const duration = Number.isFinite(seconds) ? `${seconds.toFixed(2)} 秒${p.frames ? `（${p.frames} 帧）` : ''}` : '未记录';
+  const model = p.checkpoint_path ? _fileNameOf(p.checkpoint_path) : '未记录';
+  const sampler = p.sampler || '未记录';
+  let preset = gm.scheduler_preset || '';
+  if (!preset && p.knots) preset = _inferKnotsPreset(p.knots, p.steps, gm.scheduler);
+  const isCustom = !!gm.custom_knots || preset === 'custom_knots' || (!preset && !!p.knots);
+  let scheduler = preset ? _schedPresetLabel(preset) : (p.shift ? '默认 shift' : '未记录');
+  if (gm.scheduler) scheduler += ` · Shift ${gm.scheduler}`;
+  const steps = p.steps ?? (p.knots ? String(p.knots).split(',').length - 1 : '未记录');
+  const row = (k, v) => `<div class="job-tip-row"><span class="job-tip-k">${k}</span><span class="job-tip-v">${escHtml(v)}</span></div>`;
+  return `<div class="tip-title">已提交生成参数</div><div class="job-tip-grid">
+    ${row('分辨率', size ? size.replace(/x/i, '×') : '未记录')}
+    ${row('时长', duration)}
+    ${row('画面比例', ratio)}
+    ${row('模型', model)}
+    ${row('采样器', sampler)}
+    ${row('调度器', scheduler)}
+    ${row('步数', String(steps))}
+    ${isCustom && p.knots ? `<div class="job-tip-row job-tip-sig"><span class="job-tip-k">自定义 sigmas</span><code class="job-tip-v">${escHtml(p.knots)}</code></div>` : ''}
+  </div>`;
+}
+
+function _showJobTip(anchor, job) {
+  if (!_jobTipBox) {
+    _jobTipBox = document.createElement('div');
+    _jobTipBox.id = 'job-tip-box';
+    _jobTipBox.className = 'no-ui-i18n';
+    _jobTipBox.hidden = true;
+    document.body.appendChild(_jobTipBox);
+  }
+  _jobTipId = job.id;
+  _jobTipAnchor = anchor;
+  _jobTipBox.innerHTML = _jobParamTip(job);
+  _jobTipBox.hidden = false;
+  _placeJobTip();
+}
+
 function renderQueuePanel(box) {
   const pjJobs = jobs.filter(j => !pid || j.params?.project_id === pid);
   const shown = pjJobs.slice(0, 30);
@@ -3313,7 +3378,9 @@ function renderQueuePanel(box) {
   const sig = JSON.stringify([queuePaused, queueAutoFree,
     shown.map(j => [j.id, j.status, j.stage, j.progress])]);
   if (sig === _queueSig && box.children.length) return;
+  if (_jobTipId && _jobTipAnchor && _jobTipAnchor.isConnected) return;
   _queueSig = sig;
+  _hideJobTip();
   box.innerHTML = '';
   box.appendChild(el(`<div class="row"><h3 class="grow">任务队列（本项目）</h3></div>`));
   const deletable = pjJobs.filter(j => ['done', 'failed', 'cancelled'].includes(j.status)).length;
@@ -3358,7 +3425,8 @@ function renderQueuePanel(box) {
   if (!shown.length) box.appendChild(el('<div class="card muted">暂无任务</div>'));
   shown.forEach(j => {
     const dur = durTextLocal(j);
-    const row = el(`<div class="row card" style="margin-bottom:8px;padding:10px;gap:10px">
+    const tipAttr = j.type === 'render' ? ` data-jobtip="${escHtml(j.id)}"` : '';
+    const row = el(`<div class="row card qjob"${tipAttr} style="margin-bottom:8px;padding:10px;gap:10px">
       <span class="status-chip st-${j.status}">${{ queued: '等待中', running: '生成中', done: '完成', failed: '失败', cancelled: '已取消' }[j.status] || j.status}</span>
       <div class="grow" style="min-width:0">
         <div style="font-size: calc(13px * var(--ui-scale, 1));overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${j.title || j.id}</div>
@@ -3380,7 +3448,21 @@ function renderQueuePanel(box) {
     row.querySelector('.jdel')?.addEventListener('click', () => confirmDeleteJob(j, box));
     box.appendChild(row);
   });
+  box.onmousemove = (e) => {
+    const row = e.target.closest?.('.qjob[data-jobtip]');
+    if (!row) { _hideJobTip(); return; }
+    const id = row.dataset.jobtip;
+    if (!id || id === _jobTipId) return;
+    const job = jobs.find(x => x.id === id);
+    if (job) _showJobTip(row, job);
+  };
+  box.onmouseleave = _hideJobTip;
 }
+
+document.addEventListener('scroll', _hideJobTip, true);
+window.addEventListener('resize', _hideJobTip);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') _hideJobTip(); });
+document.addEventListener('pointerdown', _hideJobTip, true);
 
 // 删除已结束任务的记录（有视频文件时二选一：仅删记录 / 连文件一起删）
 function confirmDeleteJob(j, box) {
@@ -3744,7 +3826,7 @@ function _workParamsText(item, job, info) {
       if (preset === 'custom_knots') {
         lines.push('调度器预设：未使用（已启用自定义采样曲线）');
         lines.push(`自定义采样曲线（sigma 序列）：${p.knots}`);
-        if (gm.scheduler) lines.push(`Shift 预设：${shiftLabel}（本次被自定义采样曲线覆盖，未使用）`);
+        if (gm.scheduler) lines.push(`Shift 预设：${shiftLabel}（自定义 Sigma 下用于音频映射，不重算视频 sigma）`);
       } else if (preset) {
         lines.push(`调度器预设：${_schedPresetLabel(preset)}${gm.scheduler_preset ? '' : '（由 knots 识别）'}`);
         if (['simple', 'karras', 'exponential', 'beta57', 'beta'].includes(preset)) {

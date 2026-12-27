@@ -141,6 +141,25 @@ label[data-tip]:hover { color: var(--txt); }
 .tip-note { color: var(--txt2); border-top: 1px solid var(--line); margin-top: 6px; padding-top: 6px; }
 .tip-note b { color: var(--txt); }
 
+/* 任务队列：悬停任务卡片/进度条显示的已提交参数 */
+#job-tip-box {
+  position: fixed; z-index: 1500; width: max-content;
+  max-width: min(calc(440px * var(--ui-scale, 1)), calc(100vw - 16px));
+  max-height: calc(100vh - 16px); overflow: hidden; pointer-events: none;
+  background: var(--bg3); color: var(--txt); border: 1px solid var(--line); border-left: 3px solid var(--acc);
+  border-radius: 10px; padding: 10px 12px; box-shadow: 0 12px 32px rgba(0,0,0,.45);
+  font-size: calc(12px * var(--ui-scale, 1)); line-height: 1.55;
+}
+#job-tip-box[hidden] { display: none; }
+.job-tip-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 10px; }
+.job-tip-row { display: contents; }
+.job-tip-k { color: var(--txt2); white-space: nowrap; }
+.job-tip-v { color: var(--txt); font-weight: 600; overflow-wrap: anywhere; }
+.job-tip-sig .job-tip-v {
+  display: block; font-family: Consolas, "Cascadia Mono", monospace; font-weight: 400;
+  font-size: calc(11px * var(--ui-scale, 1)); color: var(--acc); word-break: break-all; line-height: 1.45;
+}
+
 /* ---------- workbench ---------- */
 #page-workbench .wb-layout { display: grid; grid-template-columns: 280px 1fr 300px; gap: 14px; height: 100%; }
 .proj-list { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow: auto; }

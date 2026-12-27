@@ -1,5 +1,10 @@
 # 更新日志
 
+## v0.1.10 — 2026-12-27
+
+- **任务队列悬停显示已提交参数**：鼠标移到任务队列中的渲染任务卡片/进度条上，立即弹出参数框（分辨率、时长、画面比例、主模型、采样器、调度器及 Shift、步数；自定义 Sigma 时追加完整 sigma 序列），移开即消失。提示框在 4 秒轮询期间保持不闪退，旧任务/已完成任务同样可查看其提交快照。
+- **自定义 Sigma 恢复 Shift 生效（与 ComfyUI 对齐）**：ComfyUI 的 `MiniMaxH3SigmaShift` 即使面对直连 `SamplerCustomAdvanced` 的手填 sigmas，也仍把 `shift_video/shift_audio` 交给 DiT：视频 sigma 由你的自定义曲线直接决定（Shift 不会重算视频 sigma），但音频 timestep 仍由 `time_shift_sigma(sigma_v, shift_v, shift_a)` 及 `audio_scale=shift_v/shift_a` 决定。Ccc 之前勾选自定义采样曲线会禁用 Shift 并从提交中删掉它，现已修正：自定义模式下 Shift 可编辑，提交同时带原始 `knots` 与 `shift`（例如 12/3），Tela 用 knots 作视频 sigma、用 shift 作音频映射；项目页提示与旧 studio 提交逻辑同步修正，旧任务参数面板也更新说明。simple_shift6 / H3 渐进 V2 仍按固定曲线覆盖 Shift。
+
 ## v0.1.9 — 2026-12-27
 
 - **修复 ComfyUI 调度器预设漏掉 Shift（simple / karras / exponential / beta57 / beta）**：ComfyUI 的 `MiniMaxH3SigmaShift` 先按 `shift_video`（默认 12）建立 `model_sampling` 的 1000 格 sigma 网格，`BasicScheduler` 再在已 shift 的网格上计算；Ccc 之前这些预设直接用未 shift 的公式并删除 `shift`，与 ComfyUI 不等价。现在 `computeKnots(preset, steps, shift)` 全按当前 Shift 视频值复刻：simple 用 shift 后网格的 `simple_scheduler` 取点（8 步 12/3 = `1,0.9882,0.973,0.9524,0.9231,0.878,0.8,0.6316,0`）；karras / exponential 的 `sigma_min` 改为 shift 后的 `flowSigma(0.001)`（约 0.0119 而非 0.001）；beta57 / beta 按 `beta.ppf(...)` 取整后从 shift 网格取值（beta57 8 步 = `1,0.9898,0.9686,0.9327,0.8719,0.7635,0.5631,0.2353,0`；旧值为未 shift 的 `1,0.8894,0.7193,0.5357,0.3611,0.2109,0.0962,0.0244,0`）。项目页、旧 studio/workbench 都传入 Shift，项目页的 ComfyUI 式预设不再把 Shift 显示为“被覆盖”；旧任务参数面板会标明其旧曲线不等价。对这 5 个预设，请求继续带完整 `shift`：video 半值用于换算 knots，audio 半值仍传给 Tela 作为音频 shift；`simple_shift6` 保持固定 shift=6（8 步曲线与 ComfyUI simple+shift6 相同），H3 渐进 V2 保持 TelaCanvas 固定 15 步经验曲线（不是 ComfyUI 调度器）；自定义 Sigma 仍完全覆盖其它设置。与 ComfyUI 对比时还需固定相同 seed，并注意 text encoder、VAE 解码、Spark 注意力与参考视频缩放仍有差异。

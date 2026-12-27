@@ -526,7 +526,8 @@ async function submit() {
     params.knots = knots;
     params.steps = knots.split(',').length - 1;
     // video 值用于换算 knots；audio 值仍需随请求传给 Tela。
-    if (!['simple', 'karras', 'exponential', 'beta57', 'beta'].includes(state.sched_preset)) delete params.shift;
+    // 手填 knots 仍保留 Shift 做音频映射；只有固定曲线预设覆盖 Shift。
+    if (!state.knots && !['simple', 'karras', 'exponential', 'beta57', 'beta'].includes(state.sched_preset)) delete params.shift;
   }
   if (state.spark) params.spark = state.spark;
   if (state.spark_topk) params.spark_topk = state.spark_topk;
