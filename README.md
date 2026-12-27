@@ -6,7 +6,7 @@
 
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 推理引擎的本地 AI 视频创作工作台：项目工作台（Ccc Studio）+ 旧 WebUI 备用入口。生成、参考素材、实时预览、剪辑、合并、超分对比都在本地运行；不需要安装 Python/CUDA 运行环境，使用完整 Windows 包解压即可。
 
-- 当前公开版本：**v0.1.10**（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前公开版本：**v0.1.11**（见 [CHANGELOG.md](CHANGELOG.md)）
 - 仓库：<https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela>
 - 模型放置说明：[models/README.md](models/README.md)
 
@@ -16,7 +16,7 @@
 
 到仓库的 **[Releases](https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela/releases)** 页面下载：
 
-- `Ccc-Studio-Minimaxh3-Tela-v0.1.10-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
+- `Ccc-Studio-Minimaxh3-Tela-v0.1.11-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 0.6.1 通用引擎（sm_86/89/120）、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
 - 仓库源码（本页的 Code / zip）：只有程序代码、图标、启动脚本和文档，方便查看和 Review；需要自己准备运行环境。
 - 较大的运行库二进制因为 GitHub 单文件大小限制，不放进 Git，只放在 Releases。
 
@@ -29,6 +29,13 @@
 5. 若从终端或自动化工具启动/重启后端，建议用 `powershell -ExecutionPolicy Bypass -File scripts\start_backend_independent.ps1`：它通过 Windows WMI 启动同一个官方 launcher，后端父进程为 `WmiPrvSE.exe`，不会随调用者终端或自动化工具退出而被回收。
 
 > 完整包包含的 FFmpeg、Tela 等第三方组件各有自己的许可，见 [NOTICE.md](NOTICE.md)。模型授权请以各模型作者为准。
+
+## 显卡与驱动要求
+
+- 随包引擎为 **Tela v0.6.1 本地补丁构建**，包含 `sm_86` / `sm_89` / `sm_120`（含 Blackwell `sm_120a`）内核，支持 **RTX 30 / 40 / 50 系** NVIDIA 显卡（如 RTX 3060/3090、RTX 4080/4090、RTX 5080/5090）；不含 RTX 20 系（`sm_75`）内核。
+- 需要安装支持 CUDA 12.8 及以上的 NVIDIA 显卡驱动（Windows 上一般为 R570 或更新；RTX 50 系请使用最新驱动）；不需要单独安装 CUDA Toolkit。
+- 推荐 16GB 显存 + 32GB 内存起步。12GB 及以下显存运行推荐的 INT8 H3 组合容易 OOM，需要降低分辨率/帧数或改用更低显存档位。
+- 实际可用性还取决于显存/内存和模型量化组合；首次使用请先用短低分辨率样片试跑。
 
 ## 模型：不在仓库里
 
@@ -60,16 +67,19 @@ models/
 
 ## 检查更新
 
-项目根目录新增了双击就能用的更新检查器：
+项目根目录有双击就能用的更新检查器：
 
 - `检查更新.bat`（英文别名 `check_update.bat`）
 - 实际逻辑：`tools\updater\update.py`，只依赖 Python 标准库。
 
-它会访问 GitHub Release 的最新版本并与根目录的 `VERSION` 比较。只有 GitHub 版本更高时才会提示是否确认更新；点“否”不会下载任何东西。点“确认更新”后才会下载并替换程序本体。更新前建议关闭 Ccc Studio；如果更新器检测到本地服务或任务还在运行，会中止并提示先关闭，避免任务中断或文件占用。
+更新器访问 GitHub Release 的最新版本，一次检查两类更新：
 
-**更新器只修改这些程序文件/目录**：`app/`、`assets/`、`scripts/`、`tools/updater/`、`旧启动器（备用）/`，以及根目录的启动脚本、文档和 `VERSION`。
+- **程序本体更新**：比较根目录 `VERSION` 与 Release 标签；有新版时确认后下载 Release 源码包，只替换 `app/`、`assets/`、`scripts/`、`tools/updater/`、`旧启动器（备用）/`，以及根目录的启动脚本、文档和 `VERSION`。
+- **Tela 引擎更新**：Release 同时提供 `engine_release.json` 清单和对应引擎 zip 时，更新器比较本机 `engine/engine.json` 与清单的版本/构建/SHA256；不一致时提示引擎更新（版本变化时通常约 500–600 MB）。确认后下载并校验整包 SHA256 与每个引擎文件，再整体替换 `engine/`；旧引擎先完整备份到项目根目录的 `engine.ccai-backup-*`，替换或校验失败会自动恢复。以后换引擎（包括 30/40/50 系通用内核）都不用手动下载完整包。
+- 程序与引擎同时有更新时，一次确认依次安装；其中任一步失败会自动回滚本次已改动的部分。检测到本地后端服务或 `tela.exe` 仍在运行、或队列里有任务时会中止并提示先停止，不会强行覆盖正在使用的文件。点“否”不会下载任何更新包，只检查不会修改文件。
+- **更新器不会触碰**：`models/`（所有模型全部保留）、`projects/`、`outputs/`、`config.json`、`提示词库/`、`runtime/`、`tools/ffmpeg/`。这些路径在更新前后做指纹校验，任何变化都会中止并恢复程序文件；只有经过清单校验的引擎更新才会改动 `engine/`。程序备份在 `%LOCALAPPDATA%\CccStudioUpdater\backups\`，旧引擎备份保留一份在项目根目录。更新不需要重新下载模型。
 
-**更新器绝不触碰**：`models/`（所有模型全部保留）、`projects/`、`outputs/`、`config.json`、`提示词库/`、`runtime/`、`engine/`、`tools/ffmpeg/`。它会先备份旧程序文件到 `%LOCALAPPDATA%\CccStudioUpdater\backups\`，再在更新前后比较保护路径指纹；发现问题中止并回滚。更新不需要重新下载模型。更多细节见 [tools/updater/README.md](tools/updater/README.md)。
+更新前请先在 Ccc Studio 顶栏点击 **停止服务**（会先停 Tela 引擎再退出后端），并等任务完成或取消。**旧版本（例如 v0.1.10）第一次点“检查更新”只会先把程序升级到带新更新器的版本；再点一次“检查更新”就会检测并更新引擎。** 之后的新版本可以一次点击完成程序 + 引擎更新。更新器与发布资产规格、旧引擎回滚/中断恢复细节见 [tools/updater/README.md](tools/updater/README.md) 和 [tools/release/README.md](tools/release/README.md)。
 
 ## 主要功能
 
@@ -113,6 +123,7 @@ app/web/             前端：项目工作台 projects.html、旧 WebUI index.ht
 assets/icons/        项目图标
 scripts/             启动、安装、快捷方式生成脚本
 tools/updater/       检查更新器（标准库 Python）
+tools/release/       发布时生成引擎更新包与清单（make_engine_package.py）
 models/              仅空目录占位 + 放置说明（模型不发布）
 README.md / 使用说明.txt / CHANGELOG.md / NOTICE.md
 VERSION              当前版本号（更新器使用）

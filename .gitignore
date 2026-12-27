@@ -28,3 +28,9 @@ __pycache__/
 # Update scratch files
 *.ccai-new
 *.ccai-new.*
+
+# Updater runtime scratch / previous-engine backups (never commit)
+engine.ccai-backup-*/
+.ccai_engine_staging-*/
+.ccai_engine_update.json
+.ccai_engine_update.json.ccai-tmp

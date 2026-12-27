@@ -1,0 +1,118 @@
+{
+  "asset": "Ccc-Studio-engine-v0.6.1-universal.zip",
+  "build_id": "tela-0.6.1-pr576-cu128-sm86-89-120",
+  "engine_version": "0.6.1",
+  "files": {
+    "LICENSE": {
+      "sha256": "892a258332971a6794ba94e21a0465101a0c04f71834c4da1732c8a49bc6d60f",
+      "size": 6717
+    },
+    "LICENSE.LGPL-2.1": {
+      "sha256": "92a759ec0febde4750821736bbde642a3b835c0604fc81bee62f9e428f86981f",
+      "size": 27028
+    },
+    "THIRD_PARTY_NOTICES.txt": {
+      "sha256": "117893e77e71f5d0e0d9adee2d1ff17fa1c42c037c01bcc1329879ec16d368e8",
+      "size": 10840
+    },
+    "UPGRADE_0.6.1.md": {
+      "sha256": "cd8cbb9f5bc48252f58d5101be2e45e6b49baf8b75cbcb19eb2fa3eb4b036662",
+      "size": 3327
+    },
+    "assets/h3-act-scales.safetensors": {
+      "sha256": "fca3cb231a28b72528f13956492d6c421f6f717bf0241a3e698e8488d6729bed",
+      "size": 3243080
+    },
+    "assets/h3-image-act-scales.safetensors": {
+      "sha256": "91d5b2e27f58f7cd62214b92b1565bd4baf8e3ad88ca40b8c8feba7c0b4e084b",
+      "size": 3243264
+    },
+    "assets/qwen2-tokenizer/MANIFEST.json": {
+      "sha256": "da615267d2490ad27d3e1d422b91e87cf5e69d03722a8a96dca41fdff3edec1b",
+      "size": 410
+    },
+    "assets/qwen2-tokenizer/merges.txt": {
+      "sha256": "0de0bc38a29ea38eef099b677fa1ff52edd181e573529af26c4cd2136e233777",
+      "size": 1823226
+    },
+    "assets/qwen2-tokenizer/tokenizer_config.json": {
+      "sha256": "8ccf9ad86ad541e246d4d2bc59af729f21deaa4c05809d4f284934b5178c6c29",
+      "size": 11106
+    },
+    "assets/qwen2-tokenizer/vocab.json": {
+      "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+      "size": 2776833
+    },
+    "assets/qwen3vl-act-scales.safetensors": {
+      "sha256": "6406dfa126cc7a1d8cef76a70c55d4985531e607f48872facb1528621f1587ea",
+      "size": 4423136
+    },
+    "bin/avcodec-59.dll": {
+      "sha256": "a4f56b8b28e8d4a00bb27d018382fc23f67bb6d7af77b7ecfa8c0bfed98048d1",
+      "size": 1576448
+    },
+    "bin/avformat-59.dll": {
+      "sha256": "7d1ccd5a13862349502156d3321b582bb217e677515d590a9fd17eb57c491eb1",
+      "size": 490496
+    },
+    "bin/avutil-57.dll": {
+      "sha256": "f76f7877b1ac4d6579fb5b60e70f852161ddc022b7fbc81d93899b53c7a2f990",
+      "size": 897024
+    },
+    "bin/cublasLt64_12.dll": {
+      "sha256": "a21ddfc1c9cd090ab07d2c6aad235aa4f15fe60fe896d5db28adf7a279c09ef3",
+      "size": 692441600
+    },
+    "bin/cudart64_12.dll": {
+      "sha256": "9d9b868955149875ac4ef43442aaaa8913d4a7b3e4d6dd60ee871626aa045768",
+      "size": 573952
+    },
+    "bin/tela.dll": {
+      "sha256": "ea6c52cf3b63e8cb067a846fe61863742a0473731104700101f43212dcb3d219",
+      "size": 166185984
+    },
+    "bin/tela.exe": {
+      "sha256": "8079e43f0321dde47becdc828e3850b135ceeb65767cb204e294515f5ab9cd24",
+      "size": 167547392
+    },
+    "include/tela/engine.h": {
+      "sha256": "78cae855e623c09e3a6e05f45c9fe5e3177d96d44f5f1ed1c059fa8d02b3e15f",
+      "size": 8948
+    },
+    "include/tela/w4a4_c.h": {
+      "sha256": "d3c8b012100a7a387f3c99f8dd2aaf40ac64f8dfbf679e5d4ecee7babf7a1136",
+      "size": 3261
+    },
+    "lib/tela.lib": {
+      "sha256": "df758d4ed173e213be72b6a4239c99fb9c9e3cacaed0913d84f45bb2fdd152f3",
+      "size": 6224
+    },
+    "presets/anyflow2-ref2va.txt": {
+      "sha256": "e482c7b825bdec00f4e90ea98224001bbd963d7635ce3d981fa37316a6e461a1",
+      "size": 187
+    },
+    "presets/anyflow2-t2va.txt": {
+      "sha256": "41b8f6b1e31ca31d1e5d979edc6dc92b53bee3ea6f0a601934e1862835a8f16b",
+      "size": 114
+    },
+    "presets/default.txt": {
+      "sha256": "2fd314f83fff7681ecb033865d6e6b92af9b8ddb0824abb42b4206dbe71da908",
+      "size": 361
+    },
+    "presets/ideogram4.6.txt": {
+      "sha256": "ede056d2438b305b3b5137ca6ea32585a75b76d1bb1616deee3a93104f5e03d7",
+      "size": 58
+    },
+    "presets/recipes.json": {
+      "sha256": "5877d00c1016bd35f4a11843ca3b8240d1360704c1bf1f2b90e6cad0f6535097",
+      "size": 5221
+    },
+    "presets/viggle-remake.txt": {
+      "sha256": "3d2b7811f02cc25b6a031c43ad97f661eef37c923bf8c866a248c1f3b2a1ef5a",
+      "size": 162
+    }
+  },
+  "schema": 1,
+  "sha256": "8a3da15238e68982488c584d4828ef2272ef634e4b1b47947583c1739cf05941",
+  "size": 619197490
+}

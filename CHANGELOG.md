@@ -1,5 +1,10 @@
 # 更新日志
 
+## v0.1.11 — 2026-12-27
+
+- **更新器支持一键升级程序 + Tela 引擎（不再需要手动下载完整包）**：更新器新增识别 Release 的 `engine_release.json` 引擎清单、与本机 `engine/engine.json` 比较版本/构建/SHA256；清单与引擎 zip 存在且不一致时自动提示并下载，校验整包 SHA256、逐文件大小/SHA256 和 `tela.exe --version` 后，先备份旧引擎再整体替换 `engine/`，失败自动回滚。程序与引擎任一步失败会恢复本次已改动的部分；支持下载重试/续传和断电/崩溃后下次运行自动恢复旧引擎。仍对 `models/`、`projects/`、`outputs/`、`config.json`、`提示词库/`、`runtime/`、`tools/ffmpeg/` 做更新前后指纹保护。新增 `tools/release/make_engine_package.py`（固定时间戳，可复现生成引擎 zip 与清单）。旧版（如 v0.1.10）第一次点检查更新只会把程序/更新器升到新版，再点一次即检测并更新引擎；之后版本一次点击完成程序 + 引擎更新。
+- **Tela 引擎升级到 v0.6.1（本地上游热修构建）**：官方 v0.6.1 Windows 包存在上游 issue #562/#567：`tela serve` 带任何图片/视频参考时，在 `Grant::back` 的 shared ledger 回调里加载 refs 又申请 exclusive gate，立即报 `cannot upgrade shared ledger gate`（0.6.0 同代码，0.5.26 没有这段）。已以官方 v0.6.1（tag commit `f606750`）为基线应用上游 open PR #576（允许同线程 shared→exclusive gate，head `296c4df`），用本机 MSVC 2022 + CUDA 12.8 构建通用版（`CMAKE_CUDA_ARCHITECTURES=86;89;120`，含 sm_120a 内核，覆盖 RTX 30/40/50；本机 RTX 4080 实测），并配套 `cudart64_12.dll` / `cublasLt64_12.dll`；旧 0.5.26 完整备份在 `engine_v0.5.26_backup/`。验证：`tela.exe --version` = `sfumato tela 0.6.1 (abi v5)`、`doctor` GPU ok 且 build=`86,89,120`；`cuobjdump` 确认 `tela.exe`/`tela.dll` 均含 sm_86×61、sm_89×61、sm_120×61、sm_120a×5 内核；经 Ccc 真实提交一个复制项目（Cobijada `_tela` + `4-6步电影高清化-v21` LoRA + 原参考图/视频 + er_sde + beta57 5步，320×320 合法化输出22帧）任务 done、ffprobe 正常，之前带 refs 的 gate 失败消失。注意这是本地补丁构建（非官方发布二进制），CUDA 12.8、不含 CUDA 13.4 的 `l2_hints`；50 系仅核对到二进制含 sm_120/120a 内核，尚未在 50 系真机实测；0.6.1 上游仍有其它未关闭 issue（例如像素 upscaler / liteca 窗口化），Ccc 本次只实测了主渲染链路。
+
 ## v0.1.10 — 2026-12-27
 
 - **任务队列悬停显示已提交参数**：鼠标移到任务队列中的渲染任务卡片/进度条上，立即弹出参数框（分辨率、时长、画面比例、主模型、采样器、调度器及 Shift、步数；自定义 Sigma 时追加完整 sigma 序列），移开即消失。提示框在 4 秒轮询期间保持不闪退，旧任务/已完成任务同样可查看其提交快照。

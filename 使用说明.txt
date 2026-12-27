@@ -129,14 +129,21 @@
    双击项目根目录的「检查更新.bat」。它会访问 GitHub 上本项目的 Release
    （https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela），与本机 VERSION 比较。
    · 已是最新版本时会直接提示当前版本，不下载、不改文件。
-   · 有新版本时会先询问是否确认更新；点「否」不会下载也不会修改任何文件。
-   · 点「确认更新」后才会下载并更新程序本体（app、assets、scripts、更新器、
-     启动器和文档），同时不触碰 models、projects、outputs、config.json、
-     runtime、engine 和 tools/ffmpeg；更新前后会校验受保护文件没有变化。
-   · 更新前请先关闭 Ccc Studio/本地服务；如果服务仍在运行，更新器会中止并提示，
-     不会强行替换文件。更新前的程序文件备份在
-     %LOCALAPPDATA%\CccStudioUpdater\backups 目录。
-   · 更新器不会下载模型；模型建议见 models\README.md。
+    · 有新版本时会先询问是否确认更新；点「否」不会下载也不会修改任何文件。
+    · 点「确认更新」后才会下载：程序本体（app、assets、scripts、更新器、启动器
+      和文档）；如果该 Release 同时发布了 engine_release.json 与引擎 zip，
+      还会自动更新 Tela 引擎（不需要再手动下载完整包）。
+    · 引擎更新会校验整包 SHA256 和每个文件，整体替换 engine\ 目录；旧引擎先备份
+      到项目根目录的 engine.ccai-backup-*，失败会自动恢复。程序与引擎任一步
+      失败时，本次已改动的部分会回滚。
+    · 不触碰 models、projects、outputs、config.json、提示词库、runtime 和
+      tools/ffmpeg；更新前后会校验这些受保护文件没有变化。程序文件备份在
+      %LOCALAPPDATA%\CccStudioUpdater\backups 目录。
+    · 更新前请先在 Ccc Studio 顶栏点击「停止服务」，并等任务完成或取消。
+      如果后端或 tela 引擎仍在运行，更新器会中止并提示，不会强行替换文件。
+    · 旧版本（例如 v0.1.10）第一次点检查更新只会先升级程序/更新器；再点一次
+      就会检测并更新引擎。之后版本可一次点击完成程序和引擎更新。
+    · 更新器不会下载模型；模型建议见 models\README.md。
 
 【公开分享版】
    公开仓库：https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela
