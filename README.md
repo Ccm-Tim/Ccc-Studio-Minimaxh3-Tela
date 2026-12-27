@@ -6,7 +6,7 @@
 
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 推理引擎的本地 AI 视频创作工作台：项目工作台（Ccc Studio）+ 旧 WebUI 备用入口。生成、参考素材、实时预览、剪辑、合并、超分对比都在本地运行；不需要安装 Python/CUDA 运行环境，使用完整 Windows 包解压即可。
 
-- 当前公开版本：**v0.1.8**（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前公开版本：**v0.1.9**（见 [CHANGELOG.md](CHANGELOG.md)）
 - 仓库：<https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela>
 - 模型放置说明：[models/README.md](models/README.md)
 
@@ -16,7 +16,7 @@
 
 到仓库的 **[Releases](https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela/releases)** 页面下载：
 
-- `Ccc-Studio-Minimaxh3-Tela-v0.1.8-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
+- `Ccc-Studio-Minimaxh3-Tela-v0.1.9-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 引擎、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
 - 仓库源码（本页的 Code / zip）：只有程序代码、图标、启动脚本和文档，方便查看和 Review；需要自己准备运行环境。
 - 较大的运行库二进制因为 GitHub 单文件大小限制，不放进 Git，只放在 Releases。
 
@@ -78,7 +78,7 @@ models/
 - **项目文件夹快捷入口**：项目卡片墙右上角「📁 打开项目目录」打开 `projects/` 根目录；每张项目卡片「删除项目」上方的 📁 按钮直接打开该项目文件夹（显示 `anchors`、`inbox`、`merged`、`refs`、`upscaled`、`videos` 与 `project.json`）。
 - **创建项目与文件夹命名**：点「＋ 创建新项目」先在弹框中填写项目名称，确定后才进入项目；中文标题保持中文显示，文件夹名用「创建日期_英文/拼音」（如 `2026-12-26_ceshixiangmu`），非法 Windows 字符会被提示并阻止创建，同名自动追加 `_2`。旧项目的 `proj_…` 编号继续兼容。
 - **新项目默认采样**：新建项目默认 `K采样器 er_sde`、CFG `1`，并勾选「自定义采样曲线」预设 `4 · 10步 Sigmas（吃猪侠）`（Steps 由 Sigma 点数自动显示 10）；已有项目不会被改写。
-- **调度器 beta57 修正**：`beta57` 现在按 ComfyUI/RES4LYF 的 `beta_scheduler(alpha=0.5, beta=0.7)` 生成（旧版误用对称 Beta(0.57,0.57)，会导致去噪不足、画面发软）。Ccc 直接换算为 Tela `knots`，不经过 ComfyUI 的 `model_sampling` 离散取整；H3 渐进 V2 是独立的 15 步预设，不受影响。
+- **调度器预设与 ComfyUI Shift 对齐**：ComfyUI 的 `MiniMaxH3SigmaShift` 先把 `shift_video`（默认 12）应用到 `model_sampling` 的 1000 格 sigma 网格，`BasicScheduler` 的 simple / karras / exponential / beta57 / beta 都在这个已 shift 的网格上计算。Ccc 的这 5 个预设现在按当前 Shift 视频值复刻 ComfyUI：8 步 + 12/3 下 simple 为 `1,0.9882,0.973,0.9524,0.9231,0.878,0.8,0.6316,0`，beta57 为 `1,0.9898,0.9686,0.9327,0.8719,0.7635,0.5631,0.2353,0`（修复前分别是未 shift 的 `1,0.875,…,0.125,0` 与 `1,0.8894,…,0.0244,0`）；karras / exponential 的起点 `sigma_min` 也随 shift 变为约 `0.0119`（原先误用 0.001）。对这 5 个预设，提交会保留完整 Shift：video 半值用于换算 knots，audio 半值仍传给 Tela 作为音频 shift。`simple_shift6` 固定使用 shift=6，`H3 渐进 V2` 是 TelaCanvas 经验曲线、不是 ComfyUI 调度器；自定义 Sigma 仍完全覆盖其它设置。与 ComfyUI 对比时还需固定相同 seed，并留意 text encoder、VAE 解码、Spark 注意力和参考视频缩放并不相同。
 - **Simple Shift6 预设与自定义 Sigma 曲线**：调度器预设新增 `Simple Shift6 (shift=6; steps=8)`，8 步即 `1,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0` 的曲线；其下方可勾选「自定义采样曲线」并填写自己的 sigma 序列，勾选后覆盖预设与 Shift，取消勾选则回到上面的调度器预设。项目工作台会校验序列（0–1、严格递减、末尾 0）；步数由 sigma 数量−1 自动决定，勾选自定义时 Steps 输入框会禁用并跟随显示实际步数。旁边新增 Sigma 预设下拉：5 步（配 DMAD）、Viggle Remake Edit 6 步、8 步、10 步 / 12 步 / 15 步（吃猪侠），以及「7 · 自定义」；选预设会自动勾选并填入，选自定义会清空手填。
 - 选中固定的 **H3 渐进 V2** 预设时，Steps 自动锁定为 15 并禁用（曲线固定 16 节点，手动改 steps 不生效）；改回其他预设会恢复可编辑。
 - **模型设置安全应用**：「应用模型设置」只在 checkpoint/LoRA 组合真的变化且没有运行中/排队任务时才重启 Tela；仅改调度器、steps、CFG、K采样器等不会重启。有任务时只保存设置，不打断当前任务，下一次生成前自动切换模型组合；Tela 任务丢失时会立即报错，不再假运行约 30 分钟。

@@ -141,8 +141,10 @@ function _betaQuantile(t, a, b) {  // 二分求 Beta 分布分位数
  * 支持: 'simple'(均匀) | 'karras'(ρ=7) | 'exponential'(指数) | 'beta57' | 'beta'
  *       | 'h3_progressive_v2'(固定 15 步的 H3 V2 渐进曲线)
  */
-export function computeKnots(preset, steps) {
+export function computeKnots(preset, steps, shift = '12/3') {
   if (!preset) return null;
+  const shiftValue = parseFloat(String(shift || '12/3').split('/')[0]);
+  const videoShift = Number.isFinite(shiftValue) && shiftValue > 0 ? shiftValue : 12;
   // Cobijada 精炼模型在 TelaCanvas 0.0.7 的实测预设（15 步、16 个节点）。
   // 固定返回完整曲线，不能按步骤数缩放；调用方会用节点数-1 覆盖 steps。
   if (preset === 'h3_progressive_v2') {
@@ -151,21 +153,28 @@ export function computeKnots(preset, steps) {
   const n = Math.max(2, Math.min(90, parseInt(steps) || 6));
   let roundDigits = 4;
   const r4 = (v) => +v.toFixed(roundDigits);
+  const flowSigma = (t, s = videoShift) => s * t / (1 + (s - 1) * t);
   const arr = [];
   if (preset === 'simple') {
-    for (let i = 0; i <= n; i++) arr.push(r4(1 - i / n));
+    // ComfyUI simple_scheduler: sample the shifted model_sampling grid at
+    // indices len-1-floor(i * len / n) (1000 grid points for H3).
+    for (let i = 0; i < n; i++) {
+      const t = (1000 - Math.floor(i * 1000 / n)) / 1000;
+      arr.push(r4(flowSigma(t)));
+    }
+    arr.push(0);
   } else if (preset === 'simple_shift6') {
-    // simple flow schedule with video shift=6: 6t/(1+5t), t=1-i/n.
+    // ComfyUI simple_scheduler with fixed video shift=6 (not current Shift).
     // For n=8 this is exactly the shared 8-step curve (rounded to 6 digits).
     roundDigits = 6;
-    const shift = 6;
     for (let i = 0; i < n; i++) {
-      const t = (n - i) / n;
-      arr.push(r4(shift * t / (1 + (shift - 1) * t)));
+      const t = (1000 - Math.floor(i * 1000 / n)) / 1000;
+      arr.push(r4(flowSigma(t, 6)));
     }
     arr.push(0);
   } else if (preset === 'karras') {
-    const rho = 7, smin = 0.001, smax = 1;
+    // ComfyUI passes model_sampling.sigma_min/sigma_max (after SigmaShift).
+    const rho = 7, smin = flowSigma(0.001), smax = 1;
     for (let i = 0; i < n; i++) {
       const t = i / Math.max(1, n - 1);
       arr.push(r4(Math.pow(Math.pow(smax, 1 / rho)
@@ -173,7 +182,7 @@ export function computeKnots(preset, steps) {
     }
     arr.push(0);
   } else if (preset === 'exponential') {
-    const smin = 0.001, smax = 1;
+    const smin = flowSigma(0.001), smax = 1;
     for (let i = 0; i < n; i++) {
       const t = i / Math.max(1, n - 1);
       arr.push(r4(Math.exp(Math.log(smax) + t * (Math.log(smin) - Math.log(smax)))));
@@ -181,13 +190,26 @@ export function computeKnots(preset, steps) {
     arr.push(0);
   } else if (preset === 'beta57') {
     // ComfyUI / RES4LYF 的 beta57 是 beta_scheduler(alpha=0.5, beta=0.7)，
-    // 不是“α=β=0.57”。ComfyUI 取 beta.ppf(1 - i/n, α, β) 的高噪声→低噪声序列。
-    for (let i = 0; i < n; i++) arr.push(r4(_betaQuantile(1 - i / n, 0.5, 0.7)));
+    // 但它跑在 MiniMaxH3SigmaShift 处理后的 model_sampling 1000 格网格上：
+    // miniMaxH3SigmaShift 设置 shift_video=12（或当前 Shift 的视频值），
+    // beta_scheduler 再对 beta.ppf(1-i/n) × 999 取整，从 shift 后的 sigmas 取值。
+    // 直接使用未 shift 的 beta 分位数会显著偏低，导致 Ccc 与 ComfyUI 完全不同。
+    for (let i = 0; i < n; i++) {
+      const q = Math.min(1, Math.max(0, _betaQuantile(1 - i / n, 0.5, 0.7)));
+      const idx = Math.round(q * 999);
+      const t = (idx + 1) / 1000;
+      arr.push(r4(flowSigma(t)));
+    }
     arr.push(0);
   } else if (preset === 'beta') {
-    // ComfyUI 默认 beta scheduler: alpha=beta=0.6。
-    const a = 0.6;
-    for (let i = 0; i <= n; i++) arr.push(r4(1 - _betaQuantile(i / n, a, a)));
+    // ComfyUI beta scheduler: alpha=beta=0.6 on the shifted 1000-point grid.
+    for (let i = 0; i < n; i++) {
+      const q = Math.min(1, Math.max(0, _betaQuantile(1 - i / n, 0.6, 0.6)));
+      const idx = Math.round(q * 999);
+      const t = (idx + 1) / 1000;
+      arr.push(r4(flowSigma(t)));
+    }
+    arr.push(0);
   } else {
     return null;
   }

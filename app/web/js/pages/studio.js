@@ -5,7 +5,7 @@
 import { api } from '../api.js?v=5';
 import * as store from '../store.js?v=5';
 import { el, toast, snapFrames, framesToSeconds, secondsToFrames, mediaUrl, computeKnots,
-         wireRefDrag, pushUploadingRef, finishUploadingRef } from '../components.js?v=5';
+         wireRefDrag, pushUploadingRef, finishUploadingRef } from '../components.js?v=6';
 
 const LIMITS = { image: 9, video: 3, audio: 3 };
 
@@ -431,7 +431,7 @@ export async function render(page) {
       <div><label>steps 步数</label><input type="number" id="st-steps" value="${state.steps}"></div>
     </div>
     <div class="muted">tela 无 ComfyUI 式独立调度器：sigma 调度由 shift 控制（默认 12/3，越小越偏简单调度），knots 可完全自定义 sigma 序列（如 1.0,0.5,0.2,0.0），两者等效于"选调度器"。</div>
-    <div><label>调度器预设（换算成等效 knots，覆盖 shift）</label><select id="st-schedp">
+    <div><label>调度器预设（ComfyUI 式预设按当前 Shift 换算；Simple Shift6 固定）</label><select id="st-schedp">
       <option value="">默认（shift 曲线）</option>
       <option value="simple" ${state.sched_preset === 'simple' ? 'selected' : ''}>simple（均匀衰减）</option>
       <option value="simple_shift6" ${state.sched_preset === 'simple_shift6' ? 'selected' : ''}>Simple Shift6 (shift=6; steps=8)</option>
@@ -521,11 +521,12 @@ async function submit() {
     sampler: state.sampler, steps: state.steps, shift: state.shift, cfg: state.cfg,
   };
   // 调度器预设：换算成等效 knots（knots 定义步数，shift 让位）
-  const knots = computeKnots(state.sched_preset, state.steps);
+  const knots = computeKnots(state.sched_preset, state.steps, state.shift);
   if (knots) {
     params.knots = knots;
     params.steps = knots.split(',').length - 1;
-    delete params.shift;
+    // video 值用于换算 knots；audio 值仍需随请求传给 Tela。
+    if (!['simple', 'karras', 'exponential', 'beta57', 'beta'].includes(state.sched_preset)) delete params.shift;
   }
   if (state.spark) params.spark = state.spark;
   if (state.spark_topk) params.spark_topk = state.spark_topk;

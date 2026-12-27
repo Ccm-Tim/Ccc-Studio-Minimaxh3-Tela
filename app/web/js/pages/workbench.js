@@ -3,7 +3,7 @@
 import { api } from '../api.js?v=5';
 import * as store from '../store.js?v=5';
 import { el, toast, snapFrames, framesToSeconds, secondsToFrames, mediaUrl, computeKnots,
-         wireRefDrag, pushUploadingRef, finishUploadingRef } from '../components.js?v=5';
+         wireRefDrag, pushUploadingRef, finishUploadingRef } from '../components.js?v=6';
 
 let proj = null;         // current project doc
 let openSegId = null;
@@ -302,13 +302,16 @@ async function renderOne(seg) {
       seed: seg.seed ?? -1, audio: st.audio || 'generate',
       preview: 'auto',
       sampler: st.sampler, step_cache: st.step_cache || undefined, spark: st.spark || undefined,
+      shift: st.shift || '12/3',
       refs: (seg.refs || []).map(r => ({ path: r.path, pin: (r.pin === '' || r.pin === undefined) ? null : r.pin })),
     };
     // 调度器预设：换算成等效 knots（knots 定义步数，shift 让位；对齐引擎默认 8 步）
-    const knots = computeKnots(st.scheduler_preset, 8);
+    const knots = computeKnots(st.scheduler_preset, 8, st.shift || '12/3');
     if (knots) {
       params.knots = knots;
       params.steps = knots.split(',').length - 1;
+      // video 值用于换算 knots；audio 值仍需随请求传给 Tela。
+      if (!['simple', 'karras', 'exponential', 'beta57', 'beta'].includes(st.scheduler_preset)) delete params.shift;
     }
     if (seg.first_frame && seg.first_frame !== '__chain__') params.first_frame = seg.first_frame;
     if (seg.last_frame) params.last_frame = seg.last_frame;
@@ -360,7 +363,7 @@ function renderSettingsCol(box) {
       <div><label>sampler 采样器</label><select id="wb-sampler">${SAMPLERS.map(s => `<option ${((st.sampler || 'lcm') === s) ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
       <div><label>shift（等效调度参数）</label><input id="wb-shift" value="${st.shift || '12/3'}"></div>
     </div>
-    <div><label>调度器预设（换算成等效 knots，覆盖 shift）</label><select id="wb-schedp">
+    <div><label>调度器预设（ComfyUI 式预设按当前 Shift 换算；Simple Shift6 固定）</label><select id="wb-schedp">
       <option value="">默认（shift 曲线）</option>
       <option value="simple" ${st.scheduler_preset === 'simple' ? 'selected' : ''}>simple（均匀衰减）</option>
       <option value="simple_shift6" ${st.scheduler_preset === 'simple_shift6' ? 'selected' : ''}>Simple Shift6 (shift=6; steps=8)</option>

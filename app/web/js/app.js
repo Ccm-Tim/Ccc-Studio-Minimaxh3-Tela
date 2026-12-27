@@ -2,9 +2,9 @@
 import { api } from './api.js?v=5';
 import * as store from './store.js?v=5';
 import { toast, openModal, closeModal } from './components.js?v=5';
-import { render as renderStudio } from './pages/studio.js?v=5';
+import { render as renderStudio } from './pages/studio.js?v=6';
 import { render as renderImage } from './pages/image.js?v=5';
-import { render as renderWorkbench } from './pages/workbench.js?v=5';
+import { render as renderWorkbench } from './pages/workbench.js?v=6';
 import { render as renderQueue } from './pages/queue.js?v=5';
 import { render as renderEditor } from './pages/editor.js?v=5';
 import { render as renderCompare } from './pages/compare.js?v=5';

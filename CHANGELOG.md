@@ -1,5 +1,9 @@
 # 更新日志
 
+## v0.1.9 — 2026-12-27
+
+- **修复 ComfyUI 调度器预设漏掉 Shift（simple / karras / exponential / beta57 / beta）**：ComfyUI 的 `MiniMaxH3SigmaShift` 先按 `shift_video`（默认 12）建立 `model_sampling` 的 1000 格 sigma 网格，`BasicScheduler` 再在已 shift 的网格上计算；Ccc 之前这些预设直接用未 shift 的公式并删除 `shift`，与 ComfyUI 不等价。现在 `computeKnots(preset, steps, shift)` 全按当前 Shift 视频值复刻：simple 用 shift 后网格的 `simple_scheduler` 取点（8 步 12/3 = `1,0.9882,0.973,0.9524,0.9231,0.878,0.8,0.6316,0`）；karras / exponential 的 `sigma_min` 改为 shift 后的 `flowSigma(0.001)`（约 0.0119 而非 0.001）；beta57 / beta 按 `beta.ppf(...)` 取整后从 shift 网格取值（beta57 8 步 = `1,0.9898,0.9686,0.9327,0.8719,0.7635,0.5631,0.2353,0`；旧值为未 shift 的 `1,0.8894,0.7193,0.5357,0.3611,0.2109,0.0962,0.0244,0`）。项目页、旧 studio/workbench 都传入 Shift，项目页的 ComfyUI 式预设不再把 Shift 显示为“被覆盖”；旧任务参数面板会标明其旧曲线不等价。对这 5 个预设，请求继续带完整 `shift`：video 半值用于换算 knots，audio 半值仍传给 Tela 作为音频 shift；`simple_shift6` 保持固定 shift=6（8 步曲线与 ComfyUI simple+shift6 相同），H3 渐进 V2 保持 TelaCanvas 固定 15 步经验曲线（不是 ComfyUI 调度器）；自定义 Sigma 仍完全覆盖其它设置。与 ComfyUI 对比时还需固定相同 seed，并注意 text encoder、VAE 解码、Spark 注意力与参考视频缩放仍有差异。
+
 ## v0.1.8 — 2026-12-27
 
 - **加速 LoRA 识别加入文件夹依据**：以前只按文件名正则 `accel|turbo|dmad|lightx2v|hyperflow|taomate|pika|pdmd` 判定，放在 `models/loras/accel/` 下但文件名是中文的 LoRA 会漏到普通 LoRA 列表。现在先看相对路径的任一目录是否为 `accel` 或 `加速`，再按原文件名关键词兜底；外部 LoRA 仍限制为 H3 候选或明确位于加速目录的文件，并按路径/名称去重，避免把 Flux/Wan 等无关 `turbo` LoRA 混入。因此 `4-6步电影高清化-v21.safetensors` 会显示为加速 LoRA，外部 `loras/accel/` 中不带 h3/minimax 名称的文件也不会漏。
