@@ -23,6 +23,13 @@ _port: int = 0
 _current_ckpt: str = ""          # checkpoint the running serve was launched with
 _launch_loras: list = []          # loras the running serve was launched with
 _launch_sig: str = ""            # profile signature (ckpt + loras)
+_launch_quant: str = ""          # dit quantization the running serve was launched with
+_launch_sampler: str = ""        # sampler used for this launch (image profile guard)
+_launch_steps: str = ""          # steps used for this launch (image profile guard)
+_launch_dwd: str = ""            # pi-H3 DWD adapter served as a launch default
+_launch_text_encoder: str = ""   # text encoder served as a launch default
+_launch_plato: str = ""          # Plato Key projection served as a launch default
+_launch_vae: str = ""            # explicit family VAE served as a launch default
 _log_file = config.LOGS_DIR / "engine.log"
 
 
@@ -36,6 +43,34 @@ def launch_loras() -> list:
 
 def launch_sig() -> str:
     return _launch_sig
+
+
+def launch_quant() -> str:
+    return _launch_quant
+
+
+def launch_sampler() -> str:
+    return _launch_sampler
+
+
+def launch_steps() -> str:
+    return _launch_steps
+
+
+def launch_dwd() -> str:
+    return _launch_dwd
+
+
+def launch_text_encoder() -> str:
+    return _launch_text_encoder
+
+
+def launch_plato() -> str:
+    return _launch_plato
+
+
+def launch_vae() -> str:
+    return _launch_vae
 
 
 def base_url() -> str:
@@ -116,7 +151,7 @@ def _resolve_text_encoder(te: str, cfg: dict) -> str:
     此前 serve 从未收到 --text-encoder，tela 按默认家族名自搜索——用户在设置页
     选的社区编码器（如 heretic int8）从来就没生效过。"""
     p = Path(te)
-    if p.is_file():
+    if p.is_file() or p.is_dir():
         return str(p)
     name = Path(te).name
     roots = [config.BUNDLED_MODELS / "text_encoders"]
@@ -132,8 +167,11 @@ def _resolve_text_encoder(te: str, cfg: dict) -> str:
 
 
 def _build_serve_args(cfg: dict, port: int) -> list[str]:
-    global _current_ckpt
+    global _current_ckpt, _launch_quant, _launch_sampler, _launch_steps, _launch_dwd
+    global _launch_text_encoder, _launch_plato, _launch_vae
     d = cfg["defaults"]
+    _launch_sampler = str(d.get("sampler") or "")
+    _launch_steps = str(d.get("steps") or "")
     args = [
         str(config.ENGINE_EXE), "serve",
         "--port", str(port),
@@ -159,11 +197,27 @@ def _build_serve_args(cfg: dict, port: int) -> list[str]:
     if d.get("text_quant"):
         quant_args += ["--quant", f"text={d['text_quant']}"]
     args += quant_args
+    _launch_quant = str(d.get("dit_quant") or "")
     # 文本编码器：设置页选择的编码器文件必须显式传给 serve——
     # 不传的话 tela 按默认家族名自搜索，社区命名（heretic 等）会搜不到
     te = d.get("text_encoder")
     if te:
         args += ["--text-encoder", _resolve_text_encoder(str(te), cfg)]
+    _launch_text_encoder = str(te or "").replace("\\", "/")
+    plato = str(d.get("plato_key") or "").strip()
+    if plato:
+        args += ["--plato-key", config.stage_ascii_path(plato)]
+    _launch_plato = plato.replace("\\", "/")
+    _launch_vae = str(d.get("vae") or "").replace("\\", "/")
+    # Optional explicit VAE overrides. Empty values keep Tela's family auto
+    # resolution (currently FP16 encode / INT8 decode / FP16 image / FP32 audio).
+    for key, flag in (("video_vae_encode", "--video-vae"),
+                      ("video_vae_decode", "--video-vae-decode"),
+                      ("image_vae", "--image-vae"),
+                      ("audio_vae", "--audio-vae")):
+        val = str(d.get(key) or "").strip()
+        if val:
+            args += [flag, val]
 
     loras_out = []
     for lora in d.get("loras", []):
@@ -174,10 +228,15 @@ def _build_serve_args(cfg: dict, port: int) -> list[str]:
         args += ["--lora", spec]
         loras_out.append({"path": lora['path'].replace("\\", "/"),
                           "strength": lora.get('strength', 1.0), "mode": mode or ""})
+    dwd = str(d.get("dwd_adapter") or "").strip()
+    if dwd:
+        args += ["--dwd-adapter", config.stage_ascii_path(dwd)]
+    _launch_dwd = dwd.replace("\\", "/")
     global _launch_sig
     _launch_loras = loras_out
     _launch_sig = _current_ckpt + "|" + "|".join(
-        l.get("path", "") + ":" + str(l.get("strength", 1.0)) for l in loras_out)
+        l.get("path", "") + ":" + str(l.get("strength", 1.0)) for l in loras_out) + \
+        "|dwd:" + _launch_dwd + "|te:" + _launch_text_encoder + "|plato:" + _launch_plato
 
     if d.get("sampler"):
         args += ["--sampler", d["sampler"]]
@@ -191,6 +250,18 @@ def _build_serve_args(cfg: dict, port: int) -> list[str]:
         args += ["--spark", d["spark"]]
     if d.get("spark_topk"):
         args += ["--spark-topk", str(d["spark_topk"])]
+    if d.get("spark_warmup") not in (None, ""):
+        args += ["--spark-warmup", str(d["spark_warmup"])]
+    if d.get("spark_min_rows") not in (None, ""):
+        args += ["--spark-min-rows", str(d["spark_min_rows"])]
+    for key, flag in (("cuda_graph", "--cuda-graph"),
+                      ("qkv_chunk", "--qkv-chunk"),
+                      ("strict_fastpath", "--strict-fastpath"),
+                      ("preload_codecs", "--preload-codecs"),
+                      ("spill_dir", "--spill-dir"), ("vae", "--vae")):
+        val = d.get(key)
+        if val not in (None, ""):
+            args += [flag, config.stage_ascii_path(str(val)) if key == "vae" else str(val)]
     if d.get("step_cache"):
         args += ["--step-cache", d["step_cache"]]
     if d.get("spectral"):
@@ -203,6 +274,10 @@ def _build_serve_args(cfg: dict, port: int) -> list[str]:
         args += ["--crf", str(d["crf"])]
     if d.get("pix_fmt"):
         args += ["--pix-fmt", d["pix_fmt"]]
+    if d.get("video_codec"):
+        args += ["--video-codec", str(d["video_codec"])]
+    if d.get("video_preset"):
+        args += ["--video-preset", str(d["video_preset"])]
     return args
 
 
@@ -368,7 +443,8 @@ def _log_tail(n: int) -> str:
 
 
 def stop(kill: bool = False) -> dict:
-    global _proc, _port, _current_ckpt, _launch_loras, _launch_sig
+    global _proc, _port, _current_ckpt, _launch_loras, _launch_sig, _launch_dwd
+    global _launch_text_encoder, _launch_plato, _launch_vae
     with _state_lock:
         proc = _proc
     if proc is None or proc.poll() is not None:
@@ -377,6 +453,10 @@ def stop(kill: bool = False) -> dict:
         _current_ckpt = ""
         _launch_loras = []
         _launch_sig = ""
+        _launch_dwd = ""
+        _launch_text_encoder = ""
+        _launch_plato = ""
+        _launch_vae = ""
         proc.terminate()  # graceful CTRL_BREAK / TerminateProcess path
         try:
             proc.wait(timeout=15)

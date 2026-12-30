@@ -36,8 +36,16 @@
        - ComfyUI 模型目录可填写并保存，保存后会重新扫描模型清单；
        - 显示额外模型类别数量、引擎/ffmpeg/运行时路径提示。
    · 引擎设置（Ccc Studio 已从顶栏移入这里，位于模型来源下面）：
-       文本编码器、底模量化、编码器量化、Spark、step-cache、Spectral、
-       ref-tokens/ref-cache、CRF、像素格式、主机内存预算都在这里调整。
+        文本编码器、底模量化、编码器量化、Spark/Spark topk/warmup/min-rows、
+        step-cache、Spectral、ref-tokens/ref-cache、CRF、像素格式、视频编码器/
+        视频预设、主机内存预算都在这里调整。Spark 细项与视频编码器/预设也可按组覆盖。
+        VAE 覆盖：视频编码 VAE（--video-vae）、视频解码 VAE（--video-vae-decode）、
+        H3-Image VAE（--image-vae）与音频 VAE（--audio-vae）；留空 auto 跟随引擎默认
+        （当前为 FP16 编码 / INT8 解码 / FP16 图片 / FP32 音频），重启 serve 后生效。
+        FP16 视频解码更慢、更占显存；INT8 解码更快。
+        引擎启动细项：cuda-graph（auto/on/off）、qkv-chunk（auto/off/64 的倍数）、
+        strict-fastpath（off/on）、preload-codecs（on/off）、spill-dir（NVMe 溢出目录，
+        留空自动；也可用 TELA_SPILL_DIR）；修改后重启 serve 生效。
        改完点底部「应用引擎设置并重启引擎」才会重启生效；顶栏不再有单独的引擎设置按钮。
    旧 WebUI 仍保留自己的「设置」页面；左下角弹窗的模型来源/引擎区在 Ccc Studio 中显示。
 
@@ -50,7 +58,8 @@
    顶栏「↺ 一键还原布局」可恢复默认布局并解除所有固定。
 
 【生成一条连续视频】
-1. 进入项目；在「视频生成组」填写提示词，添加参考图片/视频/音频，设置分辨率、
+1. 进入项目；项目顶部栏左上角的圆形大箭头「项目列表」按钮可随时返回项目列表。
+   在「视频生成组」填写提示词，添加参考图片/视频/音频，设置分辨率、
    时长、Seed 等。每组可单独折叠或点击图钉固定展开。
    「模型与采样设置」的主模型下拉不再有单独的“默认主模型（设置页）”项，
    第一项就是当前可用的默认主模型；如旧项目保存的模型文件已不存在，打开项目
@@ -63,12 +72,26 @@
      - 「参考分辨率上限」可选择 0.23/0.3/0.4/0.5/0.6/0.7/0.8/0.92/1.2/1.5/2.0MP 档位，立即更新预览窗口的
        像素尺寸与效果（例如原片 856×480 选 0.23MP → 约 640×360 的参考输入）；
        原片低于上限时不会放大；
-     - 「是否参考视频音频」默认勾选：勾选时保留音轨一起参考；取消勾选后，
-       后端会用 -an 生成无音轨的参考文件，正式生成只把画面送进去；
-       再次勾选则恢复音频参考。列表缩略图会标「仅画面」。
-     - 点「应用」后：需要时先把裁剪/重采样后的参考写到暂存文件；正式生成时
-       只提交这个裁剪段（不再用完整原片）以及所选分辨率上限，由 Tela 在进入
-       参考编码前按 MP 像素预算缩小。空结束秒等同于原片结尾。
+      - 「是否参考视频音频」默认勾选：勾选时保留音轨一起参考；取消勾选后，
+        后端会用 -an 生成无音轨的参考文件，正式生成只把画面送进去；
+        再次勾选则恢复音频参考。列表缩略图会标「仅画面」。
+     · 音频参考区新增「音频驱动（口播）」开关（默认关闭）：
+       - 关闭：上传音频只作为音色/声线参考，人物用该声线说提示词里的台词
+         （发送 Tela audio=generate）；列表标「音色参考」。
+       - 开启：上传音频直接作为口播/对嘴型音轨（发送 Tela audio=forced）；
+         列表标「口播驱动」。
+       - 开启时只支持 1 个音频参考；多个音频参考用于多说话人音色参考，
+         请保持关闭。
+       - 注意：Tela 0.6.1 的 audio 是整条音轨的全局模式，暂不支持同一次生成里
+         一部分音频口播、另一部分只作音色参考。混合需求请分两次生成后再合并，
+         或先在外部预混一条最终音轨，再整组作为口播音频输入。
+      - 点「应用」后：需要时先把裁剪/重采样后的参考写到暂存文件；正式生成时
+        只提交这个裁剪段（不再用完整原片）以及所选分辨率上限，由 Tela 在进入
+        参考编码前按 MP 像素预算缩小。空结束秒等同于原片结尾。
+     · 图片/视频参考的 ⚙ 里还可勾选「仅用于提示词编码（:prompt）」并填写
+       「作用窗口 :w（如 0-2 或 0,2）」：:prompt 只把素材送给 Qwen3-VL 文本编码器，
+       不进入 VAE/DiT 视觉参考（Remake 不支持）；:w 用于窗口化渲染时限定素材作用的窗口。
+       设置点「应用」后会立即保存。
 2. 需要接上一组时，在该组勾选「🔗 无缝衔接」。
    系统会取上一段保留画面的最后39帧（画面+音轨）做音视频同锁锚片。
    时长输入的是「有效成片时长」，按想要的裁剪后时长填，不用自己加39帧：
@@ -77,6 +100,17 @@
    无缝组裁后的合法档位是17帧的倍数（约0.708秒一档），并会自动选最近档：
    填15秒→有效357帧（14.88秒）；若希望不低于15秒，请填15.2→有效374帧（15.58秒）。
 3. 点「⚡ 一键生成」，可在「队列」查看进度；关掉浏览器页面后任务仍继续。
+   队列里已完成的视频任务右侧有「参数」、▶ 和 📂：
+   · 参数：打开「作品参数」面板，查看该视频的文件信息、主模型/LoRA、采样器、
+     步数、CFG、Seed、提示词、参考素材、任务 ID 和完整任务 JSON，可一键复制。
+     鼠标悬停在任务卡片上时，参数预览也会显示 LoRA 行（加速/其它 LoRA、
+     强度与 branch/fold 模式）；没有 LoRA 时显示「无 LoRA」。
+     带潜空间放大的任务还会同时显示「基础分辨率」和「二采后输出」，
+     不会再只显示基础尺寸。作品参数面板用「成片实际分辨率」标注文件真实尺寸，
+     并另列「基础生成分辨率」「潜空间放大」「二采后输出」。
+   · ▶ 打开内置播放器播放该视频；
+   · 📂 在资源管理器中打开视频所在文件夹并选中该视频文件。
+   任务标题里的 <Video 1> 等参考标记会按纯文本显示，不会变成空白视频框。
 4. 完成后片段自动进入「剪辑台」：
    · 新的接力片段自动设为「裁掉前39帧」（画面和音频一起裁）；
      旧的22帧接力片段仍显示22帧，按原值处理；
@@ -85,6 +119,129 @@
    · 画面锁定通过但音频锁定未确认时，不再丢弃视频或阻断合并：仍自动进入剪辑台，
      标「⚠ 视频锁定·音频待确认」，请试听接缝；满意可照常合并，不满意可重新生成。
 5. 点「合并输出（MP4）」，底部「合并成片」可预览、下载、打开输出文件夹。
+
+【原生多镜头（Tela --shots）】
+   生成组顶栏有「🎬 原生多镜头」按钮：
+   · 把已填好的生成组作为镜头，一次任务顺序渲染并拼接成一个视频；
+     同一模型配置只加载一次权重。最多 64 镜。
+   · 弹窗会列出「将作为镜头」和「将跳过（原因）」。镜头内支持提示词、帧数、
+     Seed、参考图/视频/音频（含 :mp / :prompt / :w）、首帧/尾帧、keyframe-until、
+     RefMod 与各组音频模式；所有镜头必须同分辨率，分辨率不一致的组会被跳过。
+   · 无缝接力（39 帧音视频锁）、pins、ControlNet、窗口化、局部重绘/FaceFix、
+     Remake、Latent/TaoMate、Guidance/SLG/Dial、Extend、Dub、外部音轨、
+     prefix-noise-aug 暂不支持，含这些的组会被跳过并显示原因。
+   · 默认不勾选「镜头衔接」：每个镜头独立生成。勾选后第 2 镜起用上一镜
+     末帧续接；若该镜头显式设置了首帧，仍优先使用它自己的首帧。
+
+【Latent 交接（Tela 原生）】
+   视频生成组顶栏有「🧬 Latent 交接」按钮：
+   · 导出完整 latent：用 --decode=off 生成 raw tela_av_latent_v1 .safetensors，
+     之后在「已有 latent」点「解码为视频」用 tela decode 还原 MP4。
+   · 导出/早停时可勾选「同时保存 Request 快照」（--save-request）：生成
+     requests\<job>.safetensors 与同名 .json 侧车（记录原始 seed/步数/模型/
+     采样信息与 replay_args）。窗口化/ControlNet/FaceFix 不适用。
+   · 早停半程：用 --stop-after-step k 保存第 k 步 x0 与 audio_state；可勾选
+     --stop-preview 在 latents\previews\ 生成确认用预览 MP4（不属于最终成片）。
+   · 早停结果需点「续跑后半程」，用 --resume-step k 与导出时记录的提示词/参考/seed/
+     采样设置/模型 profile 继续到结束，输出 MP4。k 必须在 1 ～ 总步数-1 之间。
+   · 导出/续跑/解码会先释放 serve 的显存和内存权重，再跑 Tela CLI；仍属同一个 GPU
+     队列任务，可暂停、排队和取消。
+   · 当前限制：原生多镜头、无缝接力、Remake、Dub、Latent Upscaler/TaoMate 不能在
+     本界面导出；早停还不支持 ControlNet、局部重绘/FaceFix、Extend、窗口化、
+     prefix-noise-aug，音频模式须为 generate 或 none。
+   · latent 存在 projects\<项目>\latents\，同名 .json sidecar 记录原始参数与模型
+     profile；续跑不受之后项目设置改动影响。
+   · Request 快照（本项目）卡片列出 requests\ 中的快照。点「精确重新采样为
+     latent」用 tela render --request：跳过 Qwen3-VL 文本/参考编码，复用快照
+     内固化的 seed/噪声/步数/采样器/CFG/位移；结果加入 latents\，可再解码。
+     Tela 0.6.1 的 --request 只写 video latent，解码结果无音轨；需要声音请使用
+     原导出/早停 latent。
+
+【H3 图片（MiniMax-H3-Image）】
+   进入项目后，项目顶部栏点「🖼 H3 图片」：
+   · 输入提示词，可选 1～9 张参考图（提示词中用 <Picture 1> 引用，点参考图标签
+     可插入）；分辨率可选预设或自定义 WxH（宽高为 32 的倍数），Seed 可填 -1。
+   · 图片任务会自动把引擎切到 H3-Image：euler / 6 步 / CFG 1 / LoRAs none /
+     2D Image VAE（minimax_h3_image_pruned_int8_convrot.safetensors +
+     models\vae\minimax_h3_image_vae_fp16.safetensors）；连续图片复用引擎，
+     下一次普通视频任务会自动切回项目模型与 LoRA。
+   · 结果保存在 projects\<项目>\images\，弹窗下方项目图片可「刷新」「查看原图」
+     「设为参考」继续迭代。16GB 显存上高分辨率（尤其 4MP 以上 / 16MP）可能很慢或失败。
+    · 当前该工作室针对 H3-Image INT8/BF16 模型；Ideogram 4.6 请用下面独立入口。
+
+【Ideogram 4.6 图片（文生图 / 多参考图编辑）】
+   进入项目后，项目顶部栏点「🎨 Ideogram 4.6」：
+   · Ccc 按「设置 → ComfyUI 模型目录」→「项目 models」的顺序查找三件组件：
+       diffusion_models\ideogram_4.6_int8_convrot.safetensors（约 9.0GB，DiT）
+       text_encoders\qwen3vl_8b_int8_convrot.safetensors（约 8.8GB）
+       vae\flux2-vae.safetensors（约 321MB）
+     同一来源内 INT8 优先于 BF16；设置里关联的 ComfyUI 目录就是主来源，不需要
+     为了 Ccc 再复制一份到项目 models（项目 models 只是找不到时的回退）。
+     文件名兼容官方 `ideogram_4.6_int8_convrot.safetensors` 与社区常见的
+     `ideogram-4.6-dev-INT8-ConvRot.safetensors` 等 INT8-ConvRot 命名。
+     GGUF、W4A8、W6A8 主模型 Tela 的 Ideogram 家族不接受，不要下载错。
+   · 弹窗逐项显示「已找到 / 缺失」、实际来源路径和最终查找顺序。缺失时生成按钮
+     禁用，并明确列出缺少哪个文件；把文件补进 ComfyUI 或项目对应子目录后，
+     点「重新扫描」。
+   · 固定 12 步 euler、CFG-free（无负面提示词）、LoRAs none。支持提示词、Seed、
+     分辨率（或「跟随参考图自动尺寸」）、最多 3 张有序参考图，以及「锁定参考图
+     背景（--snapback）」。局部编辑建议开启 snapback 并让尺寸跟随第一张参考图；
+     整图换背景/重打光可关闭。
+   · 第一次生成会重启 serve 到 Ideogram 配置；后续同配置复用引擎，下一次普通
+     视频任务自动切回项目模型。结果保存到 projects\<项目>\images\，可在弹窗内
+     继续设为参考。
+
+【Tela 元数据再创作（--from）】
+   进入项目后，项目顶部栏点「📜 元数据再创作」：
+   · 上传由 Tela CLI 生成且带 tela metadata 的文件：视频 MP4 或图片 PNG/JPG/WebP
+     （CLI 默认 --metadata embed），也可上传 --metadata sidecar 生成的 RenderSpec
+     JSON 侧车。普通 Ccc serve 渲染的视频/图片不带 Tela metadata，不能直接作为输入。
+   · 上传后先读取 metadata，显示类型、checkpoint、family/format、原始提示词、Seed、
+     尺寸、帧数；可 1:1 重跑，或覆盖提示词/Seed/尺寸（宽高需为 32 的倍数）。
+   · 视频还支持帧数覆盖（≥5）；图片固定 1 帧，帧数框会禁用。
+   · 再创作走 tela render --from CLI（先释放 serve 权重）：视频保存到本项目
+     videos/ 并自动加入剪辑台；图片保存到 images/ 并进入项目图片库；输出都会
+     重新嵌入 metadata，可继续链式再创作。
+   · 模型与 LoRA 沿用 metadata 中的参数，不在本弹窗覆盖。
+
+【批量 Guide 渲染（Tela --guides）】
+   进入项目后，项目顶部栏点「📚 批量 Guide」：
+   · 选择一组生成组作为模板；弹窗显示该组提示词、尺寸、帧数、采样与 Seed。
+   · 可勾选组内视频参考，也可上传更多视频；每个勾选的 guide 会单独渲染一条输出，
+     多个 guide 不会同时送进同一次渲染。一次任务只加载一次模型。
+   · 输出保存到项目 videos/，文件名包含 guide 名称并进入作品库（不会自动加入剪辑台）。
+   · 暂不支持首帧/尾帧、Extend、多镜头、窗口化、ControlNet、局部重绘/FaceFix、Remake、
+     AnyFlow 2.0、pi-H3 DWD、FastH3 Omni、Plato Keys、潜空间放大、Dub、无缝接力与
+     ref-tokens pcrg/codec；普通视频 refs 会由 guide 列表取代。非法组会在弹窗中提示并禁用提交。
+
+【官方模型配方（tela pull）】
+   顶栏点「📦 模型配方」打开 Tela 官方 recipes 清单：
+   · 显示每个配方/组件的可选格式（int8、w4a8、nvfp4、fp16 等）、文件大小、
+     来源、目标路径与 SHA256 前缀；本地只按文件大小显示已安装/大小不符/未安装。
+   · 每个组件可先选好格式，再点「🔍 离线校验 SHA256（不联网）」运行
+     tela pull --offline，按官方清单逐个计算 SHA256；数十 GB 需要数分钟。
+   · 「⬇ 补齐缺失 / 下载」需再点一次确认，随后调用 tela pull --yes 写入
+     Ccc 的 models 目录；建议先停止引擎并确认磁盘和网络。
+   · 校验/下载在后台进行，可查看日志或取消；也可用 TELA_RECIPES 指定自定义清单。
+
+【量化烘焙（tela quantize）】
+   顶栏「📦 模型配方」→ 右上角「🧪 量化烘焙」：
+   · 选择源 checkpoint（H3 DiT 的 INT8/BF16 或 Qwen3-VL 文本编码器），目标格式可选
+     int4 / W4A8（通用）或 nvfp4（Blackwell 优先）；输出自动写入
+     models\diffusion_models\ 或 models\text_encoders\，可修改文件名，不能覆盖已有文件。
+   · 高级选项：Hadamard（nvfp4）、av-lambda、keep-int8-blocks、act-scales、hessians、
+     LoRA（仅 DiT）。任务进入 Ccc 队列，运行前自动释放引擎显存，可在队列取消。
+   · 「Hessian 校准数据」卡片 →「采集 Hessian…」：选择 H3-Image 或 H3 视频的 INT8/BF16
+     源 checkpoint，填写校准提示词、尺寸/Seed（视频另有帧数）与采样步数（默认官方 6/25）；
+     --capture-hessians 实时采集 200 层 DiT，保存到 models\hessians\<任务ID>\，
+     含 video/audio manifest、50 个分块、根 h3-act-scales.safetensors 与 ccc-hessian.json。
+     H3-Image 约 30.9GiB（video 单组），H3 视频约 61.7GiB（video+audio）；长时 I/O
+     密集，失败/取消/服务重启会自动清理未完成目录。量化弹窗会列出已完成目录，且只允许
+     使用与当前量化源 checkpoint 相同的 Hessian 校准数据。
+     提示词每行一条，最多 16 条；每条独立完整采样并累积到同一目录（clips 递增），
+     磁盘占用不随条数倍增但耗时增加。H3 视频 video+audio 双组路径已本机验证。
+   · 本机已验证 Qwen3-VL-2B → NVFP4（1.79GiB，自包含）。RTX 4080 等非 Blackwell
+     加载时会自动 BF16 反量化；该量化编码器可配 2B Plato key 供 Tela CLI 使用。
 
 【Seed 随机种子】
    Seed 数字框右侧有下拉模式：
@@ -107,23 +264,133 @@
    自动预览已开时不会显示多余的按钮；点小窗放大后，按 Esc、点图片或点外面都能缩回。
 
 【超分对比】
-   顶栏「🔬 超分对比」可选已安装且就绪的 RelayVSR x2 / SeedVR2 3B，
+   顶栏「🔬 超分对比」可选已安装且就绪的 RelayVSR x2 / x4、SeedVR2 3B / 7B，
    可以从作品下拉选择，或点「📂 浏览本机视频…」打开 Windows 原生文件窗口，
    在里面切大图标/详细信息、看缩略图与修改日期来选视频；选中后原片 A 可预览，
    完成后在 B 窗口播放超分结果，并可打开输出文件夹。
    当前超分对比只支持视频，图片素材超分暂未接入界面。
 
 【需要什么电脑】
-   Windows 10/11 x64 + NVIDIA 显卡（RTX 20/30/40/50，6GB 显存起步）。
-   不需要安装 Python/CUDA，全部内置。
-   1080p 长片段对 16GB 显存和 32GB 内存很吃紧；OOM 时优先降低分辨率/帧数，
+   Windows 10/11 x64 + NVIDIA 显卡（RTX 30/40/50 系，CUDA 12.8+；不含 RTX 20）。
+   推荐 16GB 显存 + 32GB 内存起步；不需要安装 Python/CUDA，全部内置。
+   12GB 及以下显存跑 INT8 H3 / Remake 容易 OOM，1080p 长片段也很吃紧；OOM 时优先降低分辨率/帧数，
    关闭其他占内存的程序；正式长片前先用低分辨率短片段试跑。
 
 【模型与日志】
    常用模型、文本编码器和 VAE 都在 models/。单独切换到新模型后先做小样测试。
-   Cobijada 社区试验版在当前 Tela 0.5.26 中只能加载、不能正确出片，已禁用，
-   不要在模型下拉里尝试使用。
+   社区版 Cobijada 若缺少 .comfy_quant 量化标记，Tela 会加载失败；请使用带标记的兼容副本
+   （见 README 中的 Hugging Face 模型卡与说明），不要使用不兼容的旧文件。
    有问题先看 outputs\logs\launcher.log 和 outputs\logs\engine.log。
+
+【Tela 官方高级功能】
+   每个生成组下方有可折叠的「🧪 Tela 官方高级功能」面板：
+   面板采用「每卡启用 + 已启用摘要 + 应用/校验」模式。每张高级功能卡右上角
+   都有一个「启用」开关（共 19 张卡；窗口化和前缀噪声增强是两张独立卡）。
+   启用后卡片会展开显示参数；未启用时卡片自动收起，只剩一行紧凑标题栏。
+   · 关闭卡片：说明和参数区隐藏、不可操作，但已经填写的模式、模型、文件、数值
+     都会保留（标题栏显示“参数保留”）；关闭的模块不会提交给 Tela，也不会参与
+     校验。重新启用后卡片原地展开并恢复原值。
+   · 已启用摘要：面板顶部实时列出“本次启用”（含关键模式/倍率）和“未启用但
+     保留”。组折叠时也会显示“已启用 N 项”。
+   · “✓ 应用并校验本组高级设置”：立即保存本组设置，并校验当前启用的模块与
+     互斥条件，在按钮下方显示通过/缺失项/哪些模块不会生效；修改后会提示
+     “尚未重新校验”。真正提交生成时仍会按同一规则自动校验。
+   · 每个组的开关各自独立。旧项目首次打开时会按旧版“填写或勾选即生效”的规则
+     推断一次并写入开关；之后再以显式开关为准。
+   · 首帧 / 尾帧 / keyframe-until（需要 FL2VA 或混合 FL2VA+Ref2VA 主模型）
+   · ⚡ AnyFlow 2.0（4 步加速）：Ref2VA（需要至少 1 张图片/视频参考或 RefMod）
+     或 T2VA（纯文字）；自动临时切到 H3 Ref2VA / FL2VA 基座，只加载对应
+     models\loras\AnyFlow2\anyflow2_h3_*_33b_4step_bf16.safetensors（:fold），
+     强制 euler / 4 步 / CFG 1 / shift 12/3 / spark；下一组自动恢复项目模型与 LoRA。
+     仅支持普通单程（参考/RefMod/音频）；不支持首尾帧、pins、ControlNet、窗口化、
+     局部重绘/FaceFix、Extend、Remake、Latent/TaoMate、Guidance/SLG/Dial、Dub、无缝。
+     T2VA 模式为文生视频，请先移除图片/视频参考；首版不支持 AnyFlow 的首尾帧。
+   · 🎞 pi-H3 1.5 DWD（无 VAE 直出）：可选 4 步 / 2 步 DWD；自动临时切到纯 H3
+     FL2VA 基座，启动 serve 时加载 models\loras\pi-H3\pi_h3_1_5_*step_dwd_adapter_int8_convrot.safetensors，
+     不加载项目 LoRA，强制 piflow / 对应步数 / CFG 1 / shift 12/3 / spark；DWD 直接
+     预测像素、跳过 Video VAE，仍可生成同步音频。支持纯文字、首帧、尾帧；不支持
+     图片/视频/音频参考、RefMod、pins、ControlNet、窗口化、局部重绘/FaceFix、Extend、
+     Remake、Latent/TaoMate、Guidance/SLG/Dial、Dub、无缝接力与外部音轨。
+     下一组自动恢复项目模型与 LoRA；原生多镜头 / Latent 交接不支持 DWD。
+   · 🚀 FastH3 Omni（8 步 PDD）：临时切到 models\diffusion_models\fasth3_omniref_8step_pruned_int8_convrot.safetensors，
+     不加载项目 LoRA；强制 steps=8 并清除 knots（该 checkpoint 的 32-bin PDD head
+     未带 pdd_sigmas，Tela 不传 steps 时会默认 6 步），同时强制 euler / CFG 1 /
+     shift 12/3 / spark；支持有序图片/视频/音频参考与 RefMod；下一普通任务自动恢复
+     项目模型与 LoRA。首版不支持首帧/尾帧、pins、ControlNet、窗口化、局部重绘/FaceFix、
+     Extend、Remake、Latent/TaoMate、Guidance/SLG/Dials、Dub、无缝与外部音轨。
+   · 🧠 Plato Keys（小文本编码器）：可选 2B / 4B / 8B 的 HF 目录（文本量化
+     BF16），另可选本机已安装的 Qwen3-VL-2B NVFP4 量化编码器（选项
+     「Qwen3-VL-2B NVFP4 + Plato key」，--quant text=nvfp4；非 Blackwell 自动
+     BF16 反量化）。临时把 32B 文本编码器换成对应目录/文件，并加载
+     models\plato_keys\qwen3vl_*_to_h3_32b_ridge.safetensors；下一普通任务自动
+     恢复项目 32B 编码器。仅支持普通生成组；暂不能与 Viggle Remake /
+     AnyFlow 2.0 / pi-H3 DWD 同时使用，原生多镜头 / Latent 交接不支持 Plato。
+     本机已安装 2B BF16、2B NVFP4、4B；8B 需自行安装对应 HF 目录与 key。
+   · 🎛 H3 Dials（转向向量 / Dial Rack）：从 models\dials\ 选择已安装的 MiniMax H3
+     Dials（本机 23 个），最多叠加 8 个；每个可设强度（-10..10）与 hold；与原始
+     dial 文本框二选一。不能与 Remake / AnyFlow / DWD / 窗口化 / ControlNet /
+     局部重绘 / 原生多镜头同时使用；极端强度可能改变身份、动作或音频。
+   · 🔎 参考素材高级控制：按组覆盖 ref-tokens（full / pcrg / codec；codec 使用
+     已安装的 CodecOPSD :ref LoRA 与带 codec_gazer 的引擎，选中后自动加载 ref
+     LoRA，可与项目加速 LoRA 共存）、ref-vlm-drop（on/off）、guide-megapixels
+     （视频参考编码预算，默认 0.23）与 sheet-megapixels（图片参考预算，留空为
+     生成像素面积）。单素材 :Xmp/:WxH/:max 优先；ControlNet 与 pcrg/codec 不能同用；
+     原生多镜头暂不支持这些组级控制。
+   · 参考保留遮罩 ref-mask：在同一卡片上传图片/视频遮罩（非黑区域强制保留
+     对应参考 token）。需要在本组选择 ref-tokens=pcrg 或 codec、恰好一个非 :prompt
+     的视频参考；窗口化 / ControlNet / 原生多镜头不能同用。
+   · ⚡ 缓存 / 内核 / Spectral 细项：按组覆盖 step-cache（off/reuse/tea/taylor/
+     reuse+tea/reuse+taylor/liteca）、step-cache-thresh、step-cache-alpha、
+     块级 KV reuse（reuse / reuse-blocks / reuse-anchor / reuse-schedule）、
+     ref-cache（off/auto/dna/dna:N）、swiglu-quant、spark-reblock-reuse 与
+     spectral（off/on/speed，可带 :delta[:min_scale]）。留空跟随项目/引擎默认；
+     与块级 reuse 组合请选 step-cache=reuse+tea / reuse+taylor，固定复用深度
+     请把 reuse-schedule 设为 flat（adaptive 会覆盖显式 reuse-blocks）；
+     ControlNet 不能与步缓存、reuse、ref-cache、Spectral 同用；Spectral 还与
+     窗口化/Remake/Extend/Guidance/SLG/局部重绘/Latent Upscaler 等冲突，以 Tela 预检为准。
+   · 🚀 Spark 细项 / 输出编码：按组覆盖 spark-warmup（0–1，0 关闭暖启动）、
+     spark-min-rows（非负整数，0 关闭阈值）、video-codec（libx264 / h264_nvenc /
+     auto）与 video-preset（libx264 用 ultrafast..placebo，NVENC 用 p1..p7）。
+     留空跟随项目/引擎默认；codec 与 preset 不匹配会在提交前拦截。
+   · 视频续写 Extend（上传源视频，可设锁定帧数、at 帧位、:tail、:no-audio、:soft；
+     与本组「无缝衔接」二选一）
+   · ControlNet 结构控制（姿态/深度/线稿；需把 H3 pruned INT8/BF16 模型放在
+     models\model_patches\ 或 ComfyUI 的 model_patches\，如
+     minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors）
+   · 局部重绘 / FaceFix（上传画布、遮罩；可调 denoise、遮罩反相/扩张/羽化、
+     diff-diffusion、保留画布原声；FaceFix 需要同时有画布与遮罩）
+   · 长视频窗口化（window-frames/overlap/blend/rope；先启用窗口化卡片）
+   · 前缀噪声增强 prefix-noise-aug（独立卡片；启用后填 0–0.5，>0 生效）
+   · 🎭 Viggle Remake（换人 / 视频编辑）：选择 Remake 专用模型（swap/edit；本机为
+     viggle_remake_swap_pruned_int8_convrot.safetensors 与
+     viggle_remake_edit_pruned_int8_convrot.safetensors，约 20.97GB/个）；
+     本组必须恰好 1 个带音轨的视频参考作为 guide，并至少 1 张图片参考或视觉 RefMod。
+     生成时自动用 euler/6步/CFG1/官方 knots/audio=forced/keyframe-until 默认 0.9/spark=on，
+     并临时切换 Remake 模型、停用项目 LoRA；下一组自动恢复。Remake 不支持普通加速 LoRA，
+     也不能与 FaceFix、局部重绘、ControlNet、窗口化、Guidance/SLG/Dial、Extend/无缝、
+     Dub、外部音轨等同时使用；首帧/尾帧与中间帧锚定（pins）官方支持。
+   · 🧠 潜空间放大 / 两阶段精修（Latent Upscaler）：可选放大+精修（refine）、
+     两阶段 split（S1+S2，总步数需等于当前项目采样步数）、只放大 latent、或同尺寸精修
+     （none:denoise）。目标尺寸 WxH 或倍率二选一，留空默认 2×；模型放在
+     models\latent_upscale_models\（本机已放入 minimax_h3_latent_upscaler_3d_fp16.safetensors）。
+     split 不能与窗口化/ControlNet 同用；本界面暂不与局部重绘/FaceFix、Remake、Extend、
+     Dub 组合。模式列表里不再有“关闭（不使用）”；不想做二采时直接关闭本卡片即可，
+     模式、模型、denoise、步数、倍率都会保留且不提交。
+   · TaoMate-RefVSR 参考引导 2K 超分：在「潜空间放大」卡片点「⚡ 应用 TaoMate-RefVSR 推荐参数」
+     （需要 upsampler.safetensors 与 adapter.safetensors）；模式自动为 refine / denoise 0.5 /
+     steps 2 / x2（需在已启用的潜空间放大卡片中使用）。给已有视频超分时上传「参考超分源视频」并在本组加参考图；画布原声会锁定，
+     本组帧数自动按源视频对齐。需要 Ref2VA 主模型；本组只加载 adapter，下一组自动恢复项目 LoRA。
+   · 音频模式（高级覆盖；自动 / generate / forced / none / 外部音轨与区间 / Dub）：
+     先启用卡片；关闭卡片不会禁用基础音频生成，也不会改变音频参考区的「音频驱动（口播）」
+     开关；只有本卡启用时，选择 none 才会让本组静音。独立音频参考仍优先由参考区的
+     「音频驱动（口播）」开关决定音色参考或直接口播。
+   · Guidance / SLG / Dial（填写 Tela 官方语法；不确定就留空；Dial 需要自备 dial 模型）
+   ControlNet 与窗口化、步缓存、ref-cache、局部重绘/FaceFix 等不兼容；Guidance/SLG
+   与窗口化、ControlNet、局部重绘/FaceFix 等不兼容，提交前会提示，Tela 也会拒绝冲突组合。
+   顶栏「🧩 RefMod」按钮可上传图片/视频/音频烘焙原生 RefMod；烘焙任务进队列，结果在
+   models\refmods\，随后在每个组的高级面板「RefMod」中选择使用（强度/份数可调）。
+   烘焙弹窗还支持 description、可选全局 size（WxH / Xmp）与 mask 图片上传；mask
+   统一作用于本批所有图片/视频来源，纯音频来源不使用；元数据写入同名 JSON 与 /api/refmods。
 
 【检查更新】
    双击项目根目录的「检查更新.bat」。它会访问 GitHub 上本项目的 Release

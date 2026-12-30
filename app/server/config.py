@@ -61,7 +61,13 @@ DEFAULT_CONFIG = {
         # relative name inside <comfyui_models>/text_encoders, vae, ...
         "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
         "video_vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+        # Legacy "video_vae" remains for config compatibility. New explicit
+        # controls: encoder (--video-vae), decoder (--video-vae-decode), image.
+        "video_vae_encode": "",
+        "video_vae_decode": "",
+        "image_vae": "",
         "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+        "vae": "",
         "dit_quant": "w4a8",
         "text_quant": "nvfp4",
         "loras": [],           # [{"path": "...", "strength": 1.0, "mode": "branch"}]
@@ -75,12 +81,21 @@ DEFAULT_CONFIG = {
         "prompt_neg": "",
         "spark": "on",
         "spark_topk": "",
+        "spark_warmup": "",
+        "spark_min_rows": "",
+        "cuda_graph": "auto",
+        "qkv_chunk": "auto",
+        "strict_fastpath": "off",
+        "preload_codecs": "on",
+        "spill_dir": "",
         "step_cache": "",
         "spectral": "",
         "ref_tokens": "",
         "ref_cache": "",
         "crf": "",
         "pix_fmt": "",
+        "video_codec": "",
+        "video_preset": "",
         "seed": -1,
     },
     # --- editing defaults --------------------------------------------------
@@ -200,6 +215,9 @@ def engine_env(cfg: dict | None = None) -> dict:
         cfg.get("ram_budget") or DEFAULT_CONFIG.get("ram_budget") or "16G")
     if cfg.get("vram_budget"):
         env["TELA_VRAM_BUDGET"] = str(cfg["vram_budget"])
+    spill_dir = str((cfg.get("defaults") or {}).get("spill_dir") or "").strip()
+    if spill_dir:
+        env["TELA_SPILL_DIR"] = spill_dir
     ff, fp = ffmpeg_paths(cfg)
     path_add = os.pathsep.join({str(ff.parent), str(ENGINE_EXE.parent)})
     env["PATH"] = path_add + os.pathsep + env.get("PATH", "")

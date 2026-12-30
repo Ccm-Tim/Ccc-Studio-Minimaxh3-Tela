@@ -1,5 +1,5 @@
 // 🎬 项目视频工作台 — 项目卡片墙 → 项目内页（生成 + 排序 + 剪辑 + 合并输出）
-import { api } from './api.js?v=13';
+import { api } from './api.js?v=18';
 import { el, toast, openModal, closeModal, framesToSeconds, secondsToFrames, snapFrames, mediaUrl,
          wireRefDrag, pushUploadingRef, finishUploadingRef, computeKnots } from './components.js?v=8';
 import { createPromptEditor, refreshPromptEditor, insertPromptAsset, syncPromptEditor } from './components/prompt_editor.js?v=1';
@@ -423,6 +423,8 @@ let view = 'gallery';   // gallery | project
 let pid = null;
 let proj = null;
 let models = null;
+let engineDefaults = {};
+let refmods = null;
 let jobs = [];
 let dragId = null;
 let saveT = null;
@@ -485,8 +487,12 @@ function st() {
     s.gen_groups = [{ id: 'g1', name: '生成组 1', open: true,
       prompt: s.prompt || '', refs: s.refs || { image: [], video: [], audio: [] },
       ratio: s.ratio || '9:16', size: s.size || '480x832',
-      frames: s.frames || 73, seed: s.seed ?? -1 }];
+      frames: s.frames || 73, seed: s.seed ?? -1, audio_ref_drive: false }];
   }
+  // Materialize the per-module switches once per group. Legacy projects infer
+  // their previous on/off state from the old activation fields; after that the
+  // explicit switch is authoritative.
+  for (const g of s.gen_groups) advEnsureState(g);
   return s;
 }
 function clipsArr() { return proj.clips ||= []; }
@@ -1069,6 +1075,7 @@ async function renderGallery() {
   jobs = await api.jobs().catch(() => []);
   let cfg = {};
   try { cfg = await api.getConfig(); } catch { /* ordering still works for this session */ }
+  engineDefaults = cfg.defaults || {};
   const ids = projects.map(p => p.id);
   const savedOrder = Array.isArray(cfg.gallery_order) ? cfg.gallery_order : [];
   const nextOrder = [];
@@ -1413,6 +1420,7 @@ async function enterProject(id) {
   const v = document.getElementById('view-project');
   v.style.display = 'block';
   models = await api.getModels().catch(() => null);
+  refmods = await api.refmods().catch(() => null);
   outdirVal = proj.settings.merge_outdir || (workspaceRoot ? `${workspaceRoot}/projects/${pid}/merged` : '');
   renderProject(v);
   // 稳定模式不因打开页面就白占 17-19GB：只在用户开启性能优先后才预热热引擎。
@@ -1490,10 +1498,38 @@ async function engineSettingsPanel(cfg = null, modelData = null) {
   const QUANT_OPTS = [['auto', 'auto'], ['int8', 'int8'], ['int4', 'int4'], ['w4a8', 'w4a8'], ['w4a16', 'w4a16'], ['nvfp4', 'nvfp4'], ['nvfp4a8', 'nvfp4a8'], ['bf16', 'bf16']];
   mkSel('底模量化', 'es-dit-q', d.dit_quant || 'auto', QUANT_OPTS, d.dit_quant || 'auto');
   mkSel('编码器量化', 'es-text-q', d.text_quant || 'nvfp4', QUANT_OPTS, d.text_quant || 'nvfp4');
+  // VAE overrides: serve-level model flags. Empty = Tela family auto.
+  const vaeNames = [...new Set(((modelData && modelData.h3_vae) || []).map(x => String(x.name || '')).filter(Boolean))];
+  const vaeOpts = (re, cur) => {
+    const opts = [['', 'auto（引擎默认）']];
+    for (const n of vaeNames) if (re.test(n) && !opts.some(o => o[0] === n)) opts.push([n, n]);
+    if (cur && !opts.some(o => o[0] === cur)) opts.push([cur, cur + '（当前）']);
+    return opts;
+  };
+  for (const [label, id, key, re] of [
+    ['视频编码 VAE（--video-vae）', 'es-vvae-enc', 'video_vae_encode', /^(minimax_h3_video_vae|ostris.*video_vae)/i],
+    ['视频解码 VAE（--video-vae-decode）', 'es-vvae-dec', 'video_vae_decode', /^(minimax_h3_video_vae|ostris.*video_vae)/i],
+    ['图片 VAE（--image-vae）', 'es-ivae', 'image_vae', /^(minimax_h3_image_vae|ostris.*image_vae)/i],
+    ['音频 VAE（--audio-vae）', 'es-avae', 'audio_vae', /^minimax_h3_audio_vae/i],
+  ]) {
+    const cur = d[key] || '';
+    mkSel(label, id, cur, vaeOpts(re, cur), cur || 'auto');
+  }
+  // Remaining engine startup/run tuning flags
+  mkSel('CUDA Graph（--cuda-graph）', 'es-cuda', d.cuda_graph || 'auto',
+    [['auto', 'auto'], ['on', 'on'], ['off', 'off']], d.cuda_graph || 'auto');
+  mkInput('qkv-chunk（auto / off / N，N 为 64 的倍数）', 'es-qkv', d.qkv_chunk || 'auto');
+  mkSel('strict-fastpath', 'es-strict', d.strict_fastpath || 'off',
+    [['off', 'off'], ['on', 'on']], d.strict_fastpath || 'off');
+  mkSel('preload-codecs', 'es-preload', d.preload_codecs || 'on',
+    [['on', 'on'], ['off', 'off']], d.preload_codecs || 'on');
+  mkInput('NVMe spill 目录（可选，--spill-dir）', 'es-spill', d.spill_dir || '');
   // Spark 加速 + topk
   mkSel('Spark 加速', 'es-spark', d.spark === 'off' ? 'off' : 'on',
     [['on', 'on'], ['off', 'off']], d.spark || 'on', 'spark');
   mkInput('spark-topk（如 0.2）', 'es-topk', d.spark_topk || '', null, 'spark_topk');
+  mkInput('spark-warmup（0–1，可选）', 'es-warmup', d.spark_warmup === 0 ? '0' : (d.spark_warmup ?? ''));
+  mkInput('spark-min-rows（非负整数，可选）', 'es-minrows', d.spark_min_rows === 0 ? '0' : (d.spark_min_rows ?? ''));
   // 步缓存
   mkSel('步缓存 step-cache', 'es-sc', d.step_cache || '',
     [['', '默认 off'], ['reuse', 'reuse'], ['tea', 'tea'], ['taylor', 'taylor'], ['reuse+tea', 'reuse+tea'], ['reuse+taylor', 'reuse+taylor'], ['liteca', 'liteca']], d.step_cache || '默认 off', 'step_cache');
@@ -1509,10 +1545,37 @@ async function engineSettingsPanel(cfg = null, modelData = null) {
   mkInput('CRF（输出质量，默认 16）', 'es-crf', d.crf || '');
   mkSel('像素格式', 'es-pix', d.pix_fmt || 'yuv420p',
     [['yuv420p', '默认 yuv420p'], ['yuv444p', 'yuv444p']], '默认 yuv420p');
+  mkSel('视频编码器', 'es-vcodec', d.video_codec || '',
+    [['', '默认（libx264）'], ['libx264', 'libx264'], ['h264_nvenc', 'h264_nvenc'], ['auto', 'auto']], d.video_codec || '默认');
+  mkInput('视频预设（可选，如 medium / p4）', 'es-vpreset', d.video_preset || '');
   mkInput('主机内存预算 (G)', 'es-ram', rb || '20G', '20G');
   // 应用
   const apply = el(`<button class="btn warn" style="margin:14px 0 16px;width:100%">⚙️ 应用引擎设置并重启引擎</button>`);
   apply.onclick = async () => {
+    const fail = (m) => {
+      toast(m, 'err', 6000);
+      apply.disabled = false;
+      apply.textContent = '⚙️ 应用引擎设置并重启引擎';
+    };
+    const warmup = document.getElementById('es-warmup').value.trim();
+    if (warmup !== '' && (!Number.isFinite(Number(warmup)) || Number(warmup) < 0 || Number(warmup) > 1)) {
+      fail('spark-warmup 需要在 0–1 之间'); return;
+    }
+    const minRows = document.getElementById('es-minrows').value.trim();
+    if (minRows !== '' && (!Number.isInteger(Number(minRows)) || Number(minRows) < 0)) {
+      fail('spark-min-rows 需要是非负整数'); return;
+    }
+    const vcodec = document.getElementById('es-vcodec').value.trim();
+    const vpreset = document.getElementById('es-vpreset').value.trim();
+    const vErr = videoEncodeError(vcodec, vpreset);
+    if (vErr) { fail(vErr); return; }
+    const qkv = document.getElementById('es-qkv').value.trim().toLowerCase();
+    if (qkv && qkv !== 'auto' && qkv !== 'off') {
+      const n = Number(qkv);
+      if (!Number.isInteger(n) || n < 64 || n % 64 !== 0) {
+        fail('qkv-chunk 需要是 auto、off 或 64 的倍数（≥64）'); return;
+      }
+    }
     apply.disabled = true;
     apply.textContent = '保存并重启引擎中…';
     const patch = { defaults: {
@@ -1521,12 +1584,25 @@ async function engineSettingsPanel(cfg = null, modelData = null) {
       text_quant: document.getElementById('es-text-q').value || undefined,
       spark: document.getElementById('es-spark').value || undefined,
       spark_topk: document.getElementById('es-topk').value.trim() || undefined,
+      spark_warmup: warmup,
+      spark_min_rows: minRows,
+      cuda_graph: document.getElementById('es-cuda').value,
+      qkv_chunk: qkv,
+      strict_fastpath: document.getElementById('es-strict').value,
+      preload_codecs: document.getElementById('es-preload').value,
+      spill_dir: document.getElementById('es-spill').value.trim() || undefined,
       step_cache: document.getElementById('es-sc').value || undefined,
       spectral: document.getElementById('es-spectral').value || undefined,
       ref_tokens: document.getElementById('es-rt').value || undefined,
       ref_cache: document.getElementById('es-rc').value || undefined,
       crf: document.getElementById('es-crf').value.trim() || undefined,
       pix_fmt: document.getElementById('es-pix').value || undefined,
+      video_codec: vcodec,
+      video_preset: vpreset,
+      video_vae_encode: document.getElementById('es-vvae-enc').value,
+      video_vae_decode: document.getElementById('es-vvae-dec').value,
+      image_vae: document.getElementById('es-ivae').value,
+      audio_vae: document.getElementById('es-avae').value,
     }, ram_budget: document.getElementById('es-ram').value.trim() || undefined };
     await api.setConfig(patch);
     await api.engineRestart({});
@@ -1602,6 +1678,7 @@ async function renderProjectPrefsExtra(host) {
     host.innerHTML = `<div class="ui-pref-error">读取设置失败：${escHtml(e.message)}</div>`;
     return;
   }
+  engineDefaults = cfg.defaults || {};
   if (!host.isConnected) return;
   host.innerHTML = '';
   host.appendChild(buildModelSourceSection(cfg, modelData));
@@ -1615,16 +1692,29 @@ async function renderProjectPrefsExtra(host) {
 
 async function renderProject(box) {
   box.innerHTML = '';
+  try { engineDefaults = ((await api.getConfig()) || {}).defaults || {}; } catch { /* keep last known defaults */ }
   const s = st();
   const shell = el('<div class="project-shell"></div>');
   box.appendChild(shell);
 
   const head = el(`<header class="project-topbar">
-    <button class="btn small ghost p-back" id="p-back">← 项目列表</button>
+    <button class="p-back" id="p-back" type="button" title="返回项目列表" aria-label="返回项目列表">
+      <span class="p-back-ico" aria-hidden="true">
+        <svg viewBox="0 0 48 48" fill="none" focusable="false">
+          <path d="M15 8 4 19l11 11" stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M4 19h21c10 0 17 6 17 15 0 6-4 10-11 11H19" stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </span>
+      <span class="p-back-label">项目列表</span>
+    </button>
     <div class="project-title">
 <div class="project-kicker">CCC STUDIO · 视频项目</div>
       <h2>${proj.name}</h2>
     </div>
+    <button class="btn small ghost" id="p-images" title="H3-Image：图片生成与参考图编辑（euler/6步/CFG1，LoRAs none）">🖼 H3 图片</button>
+    <button class="btn small ghost" id="p-ideogram" title="Ideogram 4.6：文生图与多参考图编辑（euler/12步/CFG-free，ComfyUI 模型目录优先）">🎨 Ideogram 4.6</button>
+    <button class="btn small ghost" id="p-tela-from" title="从带 Tela metadata 的 CLI 视频再创作（--from）；可覆盖提示词、Seed、尺寸与帧数">📜 元数据再创作</button>
+    <button class="btn small ghost" id="p-batch-guides" title="Tela 官方 --guides：同一提示词/参数分别渲染多个 guide 视频，每个 guide 生成一条输出">📚 批量 Guide</button>
     <div class="save-cluster">
       <button class="btn small ghost" id="p-reset-layout" title="一键恢复默认：模型设置为左栏，视频生成组、剪辑台、合并成片依次在右栏；清除自定义宽度并解除固定锁定">↺ 一键还原布局</button>
       <span class="save-state saved" data-save-state><span class="save-label">已保存</span></span>
@@ -1632,6 +1722,10 @@ async function renderProject(box) {
     </div>
   </header>`);
   head.querySelector('#p-back').onclick = backToGallery;
+    head.querySelector('#p-images').onclick = () => openImageStudio();
+    head.querySelector('#p-ideogram').onclick = () => openIdeogramStudio();
+    head.querySelector('#p-tela-from').onclick = () => openTelaFromDialog();
+    head.querySelector('#p-batch-guides').onclick = () => openBatchGuidesDialog();
     head.querySelector('#p-save').onclick = () => saveNow();
     head.querySelector('#p-reset-layout').onclick = async () => {
       const s = st();
@@ -2128,17 +2222,22 @@ function genGroupsCard() {
     <div class="module-head row"><button class="mod-fold" type="button">▾</button>
     <h3 class="grow">视频生成组</h3>
     <button class="btn ok" id="gp-all" title="按顺序自动生成所有已填好的组；无缝组自动接力上一组，无需等待">⚡ 一键生成</button>
+    <button class="btn small ghost" id="gp-shots" title="把已填好的生成组作为一个 Tela --shots 原生多镜头任务一次渲染并拼接成一个视频；支持字段和限制见弹窗">🎬 原生多镜头</button>
+    <button class="btn small ghost" id="gp-latent" title="Tela 原生 latent 交接：导出完整 latent、早停半程、续跑后半程、解码为视频；使用 Tela CLI 并会先释放 serve">🧬 Latent 交接</button>
     <button class="btn small ghost" id="gp-add">＋ 添加生成组</button>
     <button class="mod-pin" type="button">📍</button></div>
     <div class="muted">每组是一套独立的提示词/参考/参数，各自提交队列；组可折叠、可删除（至少保留一组）。点击组头展开/收起。「⚡ 一键生成」把所有已填好的组按顺序排入一个链式任务，无缝组等上一组完成自动接力（可关页面）。</div>
+    <div class="muted">「🎬 原生多镜头」把已填好的组作为一个 Tela --shots 任务一次渲染成一个视频：支持提示词、帧数、Seed、参考图/视频/音频（含 :mp/:prompt/:w）、首帧/尾帧、keyframe-until、RefMod 和各组音频模式；要求所有镜头分辨率一致。不支持无缝接力（39 帧锁）、pins、ControlNet、窗口化、局部重绘/FaceFix、Remake、Latent/TaoMate、Guidance/SLG/Dial、Extend、Dub、外部音轨、prefix-noise-aug（含这些的组会被跳过）。</div>
     <div id="pj-groups" class="col" style="gap:10px;margin-top:10px"></div></div>`);
   card.querySelector('#gp-all').onclick = () => generateAll();
+  card.querySelector('#gp-shots').onclick = () => openNativeShotsDialog();
+  card.querySelector('#gp-latent').onclick = () => openLatentDialog();
   card.querySelector('#gp-add').onclick = () => {
     groupSeq += 1;
     s.gen_groups.push({ id: 'g' + Date.now().toString(36) + groupSeq, name: `生成组 ${s.gen_groups.length + 1}`,
       open: true, prompt: '', refs: { image: [], video: [], audio: [] },
       ratio: s.gen_groups[0]?.ratio || '9:16', size: s.gen_groups[0]?.size || '480x832',
-      frames: s.gen_groups[0]?.frames || 73, seed: -1 });
+      frames: s.gen_groups[0]?.frames || 73, seed: -1, audio_ref_drive: false });
     saveProject({ settings: s });
     renderGroups();
   };
@@ -2495,6 +2594,7 @@ function groupCard(g, idx) {
 
   // 📌 中间帧锚定（AddGuide 式，作用同 ComfyUI minimaxh3 AddGuide 节点）
   body.appendChild(groupPinsSection(g));
+  body.appendChild(groupAdvancedSection(g, idx));
 
   const go = el('<button class="btn ok" style="padding:11px;margin-top:10px">🎬 生成本组视频（加入队列）</button>');
   go.onclick = () => submitGroup(g, idx);
@@ -2546,6 +2646,903 @@ function groupPinsSection(g) {
   return box;
 }
 
+// ── Tela 官方高级能力（项目工作台内）──────────────────────────────────────
+// 这些都直接进入 Tela /v1/videos 的 render 选项；文件统一经 /api/upload 存到
+// 当前项目 refs/，保存到生成组后由 buildGroupParams 进入任务快照。
+// 每个高级模块在组对象上有一个显式启用状态（g.adv_enabled[key]）。
+// 老项目没有这个字段时，按旧版的“填写即生效”规则推断一次；之后以显式开关为准。
+// 关闭模块只影响校验/提交，绝不清空用户已经填好的参数。
+const ADV_MODULE_DEFS = [
+  { key: 'frames', label: '首帧 / 尾帧', fields: ['first_frame', 'last_frame', 'keyframe_until'],
+    infer: (g) => !!(advPathOf(g.first_frame) || advPathOf(g.last_frame) ||
+      (advHasValue(g.keyframe_until) && Number(g.keyframe_until) !== 0)) },
+  { key: 'anyflow', label: 'AnyFlow 2.0', fields: ['anyflow_mode'],
+    infer: (g) => !!String(g.anyflow_mode || '').trim() },
+  { key: 'pih3_dwd', label: 'pi-H3 DWD', fields: ['pih3_dwd'],
+    infer: (g) => !!String(g.pih3_dwd || '').trim() },
+  { key: 'fasth3', label: 'FastH3 Omni', fields: ['fasth3_omni'],
+    infer: (g) => !!String(g.fasth3_omni || '').trim() },
+  { key: 'plato', label: 'Plato Keys', fields: ['plato_mode'],
+    infer: (g) => !!String(g.plato_mode || '').trim() },
+  { key: 'extend', label: 'Extend 续写', fields: ['extend_video', 'extend_frames', 'extend_at', 'extend_tail', 'extend_no_audio', 'extend_soft'],
+    infer: (g) => !!advPathOf(g.extend_video) },
+  { key: 'control', label: 'ControlNet', fields: ['control_enabled', 'control_model', 'control_guide', 'control_strength', 'control_start', 'control_end'],
+    infer: (g) => !!g.control_enabled },
+  { key: 'remake', label: 'Viggle Remake', fields: ['remake_enabled', 'remake_model'],
+    infer: (g) => !!g.remake_enabled },
+  { key: 'edit', label: '局部重绘 / FaceFix', fields: ['edit_canvas', 'edit_mask', 'edit_denoise', 'edit_diff', 'edit_facefix', 'edit_keep_audio', 'edit_mask_invert', 'edit_mask_grow', 'edit_mask_feather'],
+    infer: (g) => !!(advPathOf(g.edit_canvas) || advPathOf(g.edit_mask) || g.edit_facefix) },
+  { key: 'window', label: '长视频窗口化', fields: ['win_enabled', 'win_frames', 'win_overlap', 'win_blend', 'win_rope'],
+    infer: (g) => !!g.win_enabled },
+  { key: 'prefix', label: '前缀噪声增强', fields: ['prefix_noise_aug'],
+    infer: (g) => advHasValue(g.prefix_noise_aug) && Number(g.prefix_noise_aug) !== 0 },
+  { key: 'latent', label: '潜空间放大 / 二采', fields: ['lu_mode', 'lu_model', 'lu_size', 'lu_scale', 'lu_split', 'lu_denoise', 'lu_steps', 'lu_sampler', 'lu_spark_warmup', 'lu_adapter', 'lu_canvas'],
+    infer: (g) => { const m = String(g.lu_mode || 'off').trim().toLowerCase(); return !!m && m !== 'off'; } },
+  { key: 'audio', label: '音频模式（高级覆盖）', fields: ['audio_mode', 'audio_custom', 'audio_range', 'dub_video'],
+    infer: (g) => String(g.audio_mode || 'auto') !== 'auto' || !!advPathOf(g.audio_custom) || !!advPathOf(g.dub_video) },
+  { key: 'guidance', label: 'Guidance / SLG / Dial', fields: ['guidance', 'slg', 'dial'],
+    infer: (g) => !!(advHasValue(g.guidance) || advHasValue(g.slg) || advHasValue(g.dial)) },
+  { key: 'dials', label: 'H3 Dials', fields: ['dial_rack'],
+    infer: (g) => (Array.isArray(g.dial_rack) ? g.dial_rack : []).some(d => d && String(d.name || '').trim()) },
+  { key: 'refadv', label: 'Ref 高级控制', fields: ['ref_tokens', 'ref_vlm_drop', 'guide_megapixels', 'sheet_megapixels', 'ref_mask'],
+    infer: (g) => !!(advHasValue(g.ref_tokens) || advHasValue(g.ref_vlm_drop) ||
+      advHasValue(g.guide_megapixels) || advHasValue(g.sheet_megapixels) || advPathOf(g.ref_mask)) },
+  { key: 'cache', label: '缓存 / 内核 / Spectral', fields: ['step_cache', 'step_cache_thresh', 'step_cache_alpha', 'reuse', 'reuse_blocks', 'reuse_anchor', 'reuse_schedule', 'ref_cache', 'swiglu_quant', 'spark_reblock_reuse', 'spectral'],
+    infer: (g) => ['step_cache', 'step_cache_thresh', 'step_cache_alpha', 'reuse', 'reuse_blocks', 'reuse_anchor', 'reuse_schedule', 'ref_cache', 'swiglu_quant', 'spark_reblock_reuse', 'spectral'].some(k => advHasValue(g[k])) },
+  { key: 'tune', label: 'Spark / 输出编码', fields: ['spark_warmup', 'spark_min_rows', 'video_codec', 'video_preset'],
+    infer: (g) => ['spark_warmup', 'spark_min_rows', 'video_codec', 'video_preset'].some(k => advHasValue(g[k])) },
+  { key: 'refmod', label: 'RefMod', fields: ['refmod_name', 'refmod_strength', 'refmod_copies'],
+    infer: (g) => !!advHasValue(g.refmod_name) },
+];
+const ADV_MODULE_BY_KEY = new Map(ADV_MODULE_DEFS.map(m => [m.key, m]));
+
+function advHasValue(v) {
+  if (v === undefined || v === null || v === false) return false;
+  if (typeof v === 'string') return v.trim() !== '';
+  if (Array.isArray(v)) return v.length > 0;
+  if (typeof v === 'object') {
+    if (v.path) return String(v.path).trim() !== '';
+    return Object.keys(v).length > 0;
+  }
+  return true; // numbers, including 0, are explicit values
+}
+function advPathOf(v) {
+  if (!v) return '';
+  if (typeof v === 'string') return v.trim();
+  return String(v.path || '').trim();
+}
+function advEnsureState(g) {
+  if (!g || typeof g !== 'object') return g;
+  const map = (g.adv_enabled && typeof g.adv_enabled === 'object' && !Array.isArray(g.adv_enabled))
+    ? g.adv_enabled : {};
+  for (const m of ADV_MODULE_DEFS) {
+    if (typeof map[m.key] !== 'boolean') map[m.key] = !!m.infer(g);
+  }
+  g.adv_enabled = map;
+  return g;
+}
+function advEnabled(g, key) {
+  advEnsureState(g);
+  return !!g.adv_enabled[key];
+}
+function advSetEnabled(g, key, on) {
+  advEnsureState(g);
+  g.adv_enabled[key] = !!on;
+  if (!on) {
+    // These three used to be the activation checkboxes. Keep the legacy
+    // fields consistent with the new card switch; all other data is untouched.
+    if (key === 'control') g.control_enabled = false;
+    else if (key === 'remake') g.remake_enabled = false;
+    else if (key === 'window') g.win_enabled = false;
+    return;
+  }
+  if (key === 'control') {
+    g.control_enabled = true;
+    if (g.control_strength === undefined || g.control_strength === null) g.control_strength = 1;
+    if (g.control_start === undefined || g.control_start === null) g.control_start = 0;
+    if (g.control_end === undefined || g.control_end === null) g.control_end = 1;
+  } else if (key === 'remake') {
+    g.remake_enabled = true;
+  } else if (key === 'window') {
+    g.win_enabled = true;
+    if (g.win_frames === undefined || g.win_frames === null) g.win_frames = 90;
+    if (g.win_overlap === undefined || g.win_overlap === null) g.win_overlap = 22;
+    if (!g.win_blend) g.win_blend = 'auto';
+    if (!g.win_rope) g.win_rope = 'local';
+  } else if (key === 'anyflow') {
+    if (!String(g.anyflow_mode || '').trim() || g.anyflow_mode === 'off') g.anyflow_mode = 'ref2va';
+  } else if (key === 'pih3_dwd') {
+    if (!String(g.pih3_dwd || '').trim() || g.pih3_dwd === 'off') g.pih3_dwd = '4step';
+  } else if (key === 'fasth3') {
+    if (!String(g.fasth3_omni || '').trim() || g.fasth3_omni === 'off') g.fasth3_omni = 'on';
+  } else if (key === 'plato') {
+    if (!String(g.plato_mode || '').trim() || g.plato_mode === 'off') {
+      const p = ((models && models.plato_profiles) || [])[0];
+      g.plato_mode = p ? String(p.id || p.mode || '2b') : '2b';
+    }
+  } else if (key === 'latent') {
+    if (!['refine', 'split', 'upscale_only', 'same_size'].includes(String(g.lu_mode || ''))) g.lu_mode = 'refine';
+  }
+}
+function advEffectiveGroup(g) {
+  if (!g || typeof g !== 'object') return g;
+  advEnsureState(g);
+  const eff = { ...g, adv_enabled: { ...g.adv_enabled } };
+  for (const m of ADV_MODULE_DEFS) {
+    if (!g.adv_enabled[m.key]) {
+      for (const k of m.fields) delete eff[k];
+    } else if (m.key === 'control') {
+      eff.control_enabled = true;
+    } else if (m.key === 'remake') {
+      eff.remake_enabled = true;
+    } else if (m.key === 'window') {
+      eff.win_enabled = true;
+    }
+  }
+  return eff;
+}
+function advModuleHasData(g, key) {
+  const m = ADV_MODULE_BY_KEY.get(key);
+  return !!m && m.fields.some(k => advHasValue(g[k]));
+}
+function advStateError(g) {
+  const req = (key, field, msg) => advEnabled(g, key) && !String(g[field] || '').trim() ? msg : '';
+  return req('anyflow', 'anyflow_mode', 'AnyFlow 2.0 已启用，请选择 Ref2VA 或 T2VA 模式')
+    || req('pih3_dwd', 'pih3_dwd', 'pi-H3 DWD 已启用，请选择 4 步或 2 步模式')
+    || req('fasth3', 'fasth3_omni', 'FastH3 Omni 已启用，请选择 FastH3 模式')
+    || req('plato', 'plato_mode', 'Plato Keys 已启用，请选择小文本编码器模式')
+    || (advEnabled(g, 'latent') && !['refine', 'split', 'upscale_only', 'same_size'].includes(String(g.lu_mode || ''))
+      ? '潜空间放大 / 二采已启用，请选择精修、split、只放大或同尺寸精修模式' : '');
+}
+function advModuleWarnings(g) {
+  const out = [];
+  const add = (key, msg) => {
+    const m = ADV_MODULE_BY_KEY.get(key);
+    if (m) out.push(`${m.label}：${msg}`);
+  };
+  for (const m of ADV_MODULE_DEFS) {
+    if (!advEnabled(g, m.key)) continue;
+    if (m.key === 'frames') {
+      if (!advPathOf(g.first_frame) && !advPathOf(g.last_frame) && !(Number(g.keyframe_until) > 0)) {
+        add(m.key, '未上传首帧/尾帧，也未填写 keyframe-until（>0），本模块不会生效');
+      }
+    } else if (m.key === 'extend') {
+      if (!advPathOf(g.extend_video)) add(m.key, '未上传续写源视频，本模块不会生效');
+    } else if (m.key === 'edit') {
+      if (!advPathOf(g.edit_canvas)) {
+        add(m.key, advPathOf(g.edit_mask) ? '只有遮罩、没有画布，校验不会通过' : '未上传画布，本模块不会生效');
+      }
+    } else if (m.key === 'prefix') {
+      if (!advHasValue(g.prefix_noise_aug)) add(m.key, '尚未填写 prefix-noise-aug（>0 才生效）');
+    } else if (m.key === 'audio') {
+      const mode = String(g.audio_mode || 'auto');
+      const custom = advPathOf(g.audio_custom);
+      const dub = advPathOf(g.dub_video);
+      if (mode === 'auto' && !custom && !dub) {
+        add(m.key, advHasValue(g.audio_range)
+          ? '音轨区间要配合外部音轨使用，当前不会生效'
+          : '当前为自动模式且未填外部音轨 / Dub，等同普通音频生成');
+      }
+    } else if (m.key === 'guidance') {
+      if (!advHasValue(g.guidance) && !advHasValue(g.slg) && !advHasValue(g.dial)) {
+        add(m.key, 'guidance / slg / dial 都为空，本模块不会生效');
+      }
+    } else if (m.key === 'dials') {
+      if (!(Array.isArray(g.dial_rack) && g.dial_rack.some(d => d && String(d.name || '').trim()))) {
+        add(m.key, 'Dial Rack 为空，本模块不会生效');
+      }
+    } else if (m.key === 'refadv') {
+      if (!['ref_tokens', 'ref_vlm_drop', 'guide_megapixels', 'sheet_megapixels', 'ref_mask'].some(k => advHasValue(g[k]))) {
+        add(m.key, '没有填写任何参考素材高级覆盖，本模块不会生效');
+      }
+    } else if (m.key === 'cache') {
+      if (!['step_cache', 'step_cache_thresh', 'step_cache_alpha', 'reuse', 'reuse_blocks', 'reuse_anchor', 'reuse_schedule', 'ref_cache', 'swiglu_quant', 'spark_reblock_reuse', 'spectral'].some(k => advHasValue(g[k]))) {
+        add(m.key, '没有填写任何缓存 / 内核 / Spectral 覆盖，本模块不会生效');
+      }
+    } else if (m.key === 'tune') {
+      if (!['spark_warmup', 'spark_min_rows', 'video_codec', 'video_preset'].some(k => advHasValue(g[k]))) {
+        add(m.key, '没有填写任何 Spark 或输出编码覆盖，本模块不会生效');
+      }
+    } else if (m.key === 'refmod') {
+      if (!advHasValue(g.refmod_name)) add(m.key, '尚未选择 RefMod，本模块不会生效');
+    }
+  }
+  return out;
+}
+function advModuleDetail(g, key) {
+  const s = (v) => String(v ?? '').trim();
+  if (key === 'frames') {
+    const bits = [];
+    if (advPathOf(g.first_frame)) bits.push('首帧');
+    if (advPathOf(g.last_frame)) bits.push('尾帧');
+    if (Number(g.keyframe_until) > 0) bits.push(`keyframe ${s(g.keyframe_until)}`);
+    return bits.join(' + ');
+  }
+  if (key === 'anyflow') return s(g.anyflow_mode);
+  if (key === 'pih3_dwd') return s(g.pih3_dwd);
+  if (key === 'fasth3') return '8 步 PDD';
+  if (key === 'plato') return s(g.plato_mode);
+  if (key === 'extend') return _fileNameOf(g.extend_video?.path || '');
+  if (key === 'control') return _fileNameOf(g.control_model || '');
+  if (key === 'remake') return _fileNameOf(g.remake_model || '');
+  if (key === 'edit') return g.edit_facefix ? 'FaceFix' : _fileNameOf(g.edit_canvas?.path || '');
+  if (key === 'window') return `${s(g.win_frames) || '—'} 帧窗`;
+  if (key === 'prefix') return s(g.prefix_noise_aug);
+  if (key === 'latent') {
+    return ({ refine: '放大+精修', split: '两阶段拆分', upscale_only: '只放大', same_size: '同尺寸精修' })[String(g.lu_mode || '')] || s(g.lu_mode);
+  }
+  if (key === 'audio') {
+    const mode = s(g.audio_mode) || 'auto';
+    if (advPathOf(g.audio_custom)) return `外部音轨 · ${mode}`;
+    if (advPathOf(g.dub_video)) return `Dub · ${mode}`;
+    return mode;
+  }
+  if (key === 'guidance') return [s(g.guidance), s(g.slg), s(g.dial)].filter(Boolean).join(' / ');
+  if (key === 'dials') return `${(Array.isArray(g.dial_rack) ? g.dial_rack : []).filter(d => d && String(d.name || '').trim()).length} 个`;
+  if (key === 'refadv') return [s(g.ref_tokens), s(g.ref_vlm_drop)].filter(Boolean).join(' / ');
+  if (key === 'cache' || key === 'tune') {
+    const m = ADV_MODULE_BY_KEY.get(key);
+    return `${m.fields.filter(k => advHasValue(g[k])).length} 项覆盖`;
+  }
+  if (key === 'refmod') return s(g.refmod_name);
+  return '';
+}
+
+function _advFileBox(g, key, label, accept, hint = '', afterUpload = null) {
+  const cur = g[key];
+  const wrap = el('<div class="adv-file"></div>');
+  wrap.appendChild(el(`<div class="adv-file-label">${escHtml(label)}</div>`));
+  const row = el('<div class="row adv-file-row"></div>');
+  const name = el(`<span class="muted adv-file-name" title="${escHtml(cur?.path || '')}">${cur?.path ? escHtml(cur.name || String(cur.path).split(/[\\/]/).pop()) : '未选择'}</span>`);
+  const btn = el(`<button type="button" class="btn small ghost">${cur?.path ? '更换' : '上传'}</button>`);
+  const rm = el(`<button type="button" class="btn small ghost"${cur?.path ? '' : ' disabled'}>清除</button>`);
+  const input = el(`<input type="file" accept="${accept}" style="display:none">`);
+  row.append(btn, rm, name, input);
+  wrap.appendChild(row);
+  if (hint) wrap.appendChild(el(`<div class="muted adv-hint">${hint}</div>`));
+  btn.onclick = () => input.click();
+  input.onchange = async () => {
+    const f = input.files && input.files[0];
+    if (!f) return;
+    btn.disabled = true; btn.textContent = '上传中…';
+    try {
+      const up = await api.upload(f, pid, 'ref');
+      g[key] = { path: up.path, url: up.url, name: f.name };
+      if (typeof afterUpload === 'function') {
+        try { await afterUpload(g[key], g); }
+        catch (e) { toast(`上传后处理失败：${e.message}`, 'warn', 5000); }
+      }
+      saveProject({ settings: st() });
+      toast(`已上传：${f.name}`, 'ok', 2500);
+      renderGroups();
+    } catch (e) {
+      toast(`上传失败：${e.message}`, 'err', 6000);
+      btn.disabled = false; btn.textContent = cur?.path ? '更换' : '上传';
+    }
+  };
+  rm.onclick = () => {
+    g[key] = null;
+    saveProject({ settings: st() });
+    renderGroups();
+  };
+  return wrap;
+}
+
+const VIDEO_PRESET_X264 = new Set(['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow', 'placebo']);
+const VIDEO_PRESET_NVENC = new Set(['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7']);
+function videoEncodeError(codec, preset) {
+  const c = String(codec || '').trim().toLowerCase() || 'libx264';
+  const p = String(preset || '').trim().toLowerCase();
+  if (!['libx264', 'h264_nvenc', 'auto'].includes(c)) return 'video-codec 只支持 libx264、h264_nvenc 或 auto';
+  if (p && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(p)) return 'video-preset 只能包含字母、数字、下划线和连字符';
+  if (!p) return null;
+  if (c === 'libx264' && !VIDEO_PRESET_X264.has(p)) return `video-preset '${p}' 不适用于 libx264（可用 ultrafast..placebo）`;
+  if (c === 'h264_nvenc' && !VIDEO_PRESET_NVENC.has(p)) return `video-preset '${p}' 不适用于 h264_nvenc（可用 p1..p7）`;
+  if (c === 'auto' && !VIDEO_PRESET_X264.has(p) && !VIDEO_PRESET_NVENC.has(p)) return `video-preset '${p}' 不是 Tela 支持的编码预设`;
+  return null;
+}
+
+function _advNum(card, g, label, key, def = '', attrs = '', hint = '') {
+  const cur = (g[key] !== undefined && g[key] !== null) ? g[key] : def;
+  const wrap = el(`<div class="adv-field"><label>${escHtml(label)}</label><input type="number" value="${escHtml(String(cur ?? ''))}" ${attrs}></div>`);
+  const input = wrap.querySelector('input');
+  input.onchange = () => {
+    const raw = input.value.trim();
+    g[key] = raw === '' ? null : Number(raw);
+    if (g[key] !== null && Number.isNaN(g[key])) g[key] = null;
+    saveProject({ settings: st() });
+  };
+  if (hint) wrap.appendChild(el(`<div class="muted adv-hint">${hint}</div>`));
+  card.appendChild(wrap);
+  return input;
+}
+
+function _advText(card, g, label, key, def = '', placeholder = '', hint = '') {
+  const value = (g[key] !== undefined && g[key] !== null) ? g[key] : def;
+  const wrap = el(`<div class="adv-field"><label>${escHtml(label)}</label><input type="text" value="${escHtml(String(value))}" placeholder="${escHtml(placeholder)}"></div>`);
+  const input = wrap.querySelector('input');
+  input.onchange = () => { g[key] = input.value.trim(); saveProject({ settings: st() }); };
+  if (hint) wrap.appendChild(el(`<div class="muted adv-hint">${hint}</div>`));
+  card.appendChild(wrap);
+  return input;
+}
+
+function _advSelect(card, g, label, key, options, def = '', hint = '') {
+  const cur = (g[key] !== undefined && g[key] !== null) ? String(g[key]) : String(def ?? '');
+  const wrap = el(`<div class="adv-field"><label>${escHtml(label)}</label><select></select></div>`);
+  const sel = wrap.querySelector('select');
+  sel.innerHTML = options.map(([v, t]) => `<option value="${escHtml(v)}">${escHtml(t)}</option>`).join('');
+  if (Array.from(sel.options).some(o => o.value === cur)) sel.value = cur;
+  sel.onchange = () => { g[key] = sel.value; saveProject({ settings: st() }); };
+  if (hint) wrap.appendChild(el(`<div class="muted adv-hint">${hint}</div>`));
+  card.appendChild(wrap);
+  return sel;
+}
+
+function _advCheck(card, g, label, key, hint = '') {
+  const wrap = el('<label class="adv-check"></label>');
+  const cb = el('<input type="checkbox">');
+  cb.checked = !!g[key];
+  cb.onchange = () => {
+    g[key] = cb.checked;
+    if (key === 'win_enabled' && cb.checked) {
+      if (g.win_frames === undefined || g.win_frames === null) g.win_frames = 90;
+      if (g.win_overlap === undefined || g.win_overlap === null) g.win_overlap = 22;
+      if (!g.win_blend) g.win_blend = 'auto';
+      if (!g.win_rope) g.win_rope = 'local';
+    }
+    if (key === 'control_enabled' && cb.checked) {
+      if (g.control_strength === undefined || g.control_strength === null) g.control_strength = 1;
+      if (g.control_start === undefined || g.control_start === null) g.control_start = 0;
+      if (g.control_end === undefined || g.control_end === null) g.control_end = 1;
+    }
+    saveProject({ settings: st() });
+  };
+  wrap.append(cb, el(`<span>${escHtml(label)}</span>`));
+  if (hint) wrap.title = hint;
+  card.appendChild(wrap);
+  return cb;
+}
+
+function advAudioValue(g) {
+  g = advEffectiveGroup(g);
+  const mode = String(g.audio_mode || 'auto');
+  if (mode === 'none') return 'none';
+  if (g.dub_video?.path && mode === 'auto' && !g.audio_custom?.path && !g.edit_keep_audio) return undefined;
+  if (g.audio_custom?.path) {
+    const range = String(g.audio_range || '').trim();
+    return g.audio_custom.path + (range ? ':' + range : '');
+  }
+  if (g.edit_keep_audio && g.edit_canvas?.path) return g.edit_canvas.path;
+  // Standalone audio refs default to voice/timbre reference (generate): the
+  // model speaks the prompted lines in that voice.  Only the explicit
+  // "音频驱动（口播）" switch turns the audio into a lip-sync soundtrack.
+  if ((g.refs?.audio || []).length) return g.audio_ref_drive ? 'forced' : 'generate';
+  if (mode === 'forced') return 'forced';
+  if (mode === 'generate') return 'generate';
+  return 'generate';
+}
+
+function groupAdvancedSection(g, idx) {
+  const s = st();
+  advEnsureState(g);
+  let refreshAdv = () => {};
+  const cardSyncers = [];
+  const details = el(`<details class="adv-details"${g.adv_open ? ' open' : ''}>
+<summary><span class="adv-summary-title">🧪 Tela 官方高级功能</span><span class="adv-count-badge">未启用</span><span class="muted adv-summary-open">点击展开 / 收起</span></summary>
+    <div class="adv-apply-bar">
+      <div class="adv-summary-line"><b>已启用摘要</b><div class="adv-summary" aria-live="polite"></div></div>
+      <div class="adv-apply-row">
+        <button type="button" class="btn small ok adv-apply">✓ 应用并校验本组高级设置</button>
+        <span class="muted adv-apply-note">只提交已启用的卡片；点击「启用」会展开设置，关闭时自动收起并保留参数。</span>
+      </div>
+      <div class="adv-apply-result" role="status" hidden></div>
+    </div>
+    <div class="adv-grid"></div>
+  </details>`);
+  details.addEventListener('toggle', () => {
+    g.adv_open = details.open;
+    saveProject({ settings: st() });
+  });
+  const grid = details.querySelector('.adv-grid');
+  const summaryBadge = details.querySelector('.adv-count-badge');
+  const summaryEl = details.querySelector('.adv-summary');
+  const resultEl = details.querySelector('.adv-apply-result');
+  const applyBtn = details.querySelector('.adv-apply');
+  const addCard = (key, title, hint = '') => {
+    const enabled = advEnabled(g, key);
+    const card = el(`<div class="adv-card col${enabled ? '' : ' adv-off'}" data-adv-mod="${escHtml(key)}"></div>`);
+    const head = el('<div class="adv-card-head"></div>');
+    head.appendChild(el(`<div class="adv-title grow">${escHtml(title)}</div>`));
+    head.appendChild(el('<span class="adv-state"></span>'));
+    const sw = el('<label class="adv-switch" title="决定本卡片是否参与校验和提交；启用后展开设置，关闭后收起并保留参数"><input type="checkbox"><span>启用</span></label>');
+    const swInput = sw.querySelector('input');
+    swInput.checked = enabled;
+    swInput.setAttribute('aria-label', `启用 ${title}`);
+    head.appendChild(sw);
+    card.appendChild(head);
+    if (hint) {
+      const hintEl = el(`<div class="muted adv-hint adv-card-hint">${escHtml(hint)}</div>`);
+      hintEl.hidden = !enabled;
+      card.appendChild(hintEl);
+    }
+    const body = el('<div class="adv-body"></div>');
+    body.hidden = !enabled;
+    body.inert = !enabled;
+    if (!enabled) body.setAttribute('aria-hidden', 'true');
+    card.appendChild(body);
+    grid.appendChild(card);
+    swInput.onchange = () => {
+      advSetEnabled(g, key, swInput.checked);
+      saveProject({ settings: st() });
+      refreshAdv();
+    };
+    return body;
+  };
+
+  // 首帧 / 尾帧 / keyframe-until
+  const frameCard = addCard('frames', '🎞 首帧 / 尾帧（FL2VA / I2V）', '需要 FL2VA 或混合 FL2VA+Ref2VA 主模型；纯 Ref2VA 模型不支持。');
+  frameCard.appendChild(_advFileBox(g, 'first_frame', '首帧图', 'image/*'));
+  frameCard.appendChild(_advFileBox(g, 'last_frame', '尾帧图', 'image/*'));
+  _advNum(frameCard, g, 'keyframe-until（0–1；留空默认）', 'keyframe_until', '', 'step="0.05" min="0" max="1"', 'pins/关键帧在 sigma 低于该值后不再强制；常用于 Viggle Remake（默认 0.9）。');
+
+  // AnyFlow 2.0 4-step basis
+  const afCard = addCard('anyflow', '⚡ AnyFlow 2.0（4 步加速）', '官方 Apache-2.0 4-step basis：临时切到 H3 Ref2VA / FL2VA 基座并只加载 AnyFlow LoRA（:fold），强制 euler / 4 步 / CFG 1 / shift 12/3 / spark；下一组自动恢复项目模型与 LoRA。仅支持普通单程（refs / RefMod / 音频）；不支持首尾帧、pins、ControlNet、窗口化、局部重绘/FaceFix、Extend、Remake、Latent/TaoMate、Guidance/SLG/Dial、Dials、Dub、无缝接力、FastH3 Omni。');
+  const afWrap = el('<div class="adv-field"><label>AnyFlow 2.0 模式</label></div>');
+  const afSel = el(`<select id="af-mode"><option value="">请选择 AnyFlow 模式…</option><option value="ref2va">Ref2VA · 参考图/视频 4 步</option><option value="t2va">T2VA · 文生视频 4 步</option></select>`);
+  afSel.value = g.anyflow_mode || '';
+  afWrap.appendChild(afSel);
+  afCard.appendChild(afWrap);
+  const afHint = el(`<div class="muted adv-hint">${escHtml(anyflow2Hint(g.anyflow_mode))}</div>`);
+  afSel.onchange = () => { g.anyflow_mode = afSel.value; saveProject({ settings: st() }); afHint.textContent = anyflow2Hint(g.anyflow_mode); };
+  afCard.appendChild(afHint);
+  cardSyncers.push(() => { afSel.value = g.anyflow_mode || ''; afHint.textContent = anyflow2Hint(g.anyflow_mode); });
+
+  // pi-H3 1.5 DWD decoder-free distillation
+  const dwdCard = addCard('pih3_dwd', '🎞 pi-H3 1.5 DWD（无 VAE 直出）', 'Stanford pi-H3 1.5：临时切到 H3 FL2VA 基座，启动 serve 时加载 DWD 适配器（不加载项目 LoRA），强制 piflow / 2 或 4 步 / CFG 1 / shift 12/3 / spark；跳过 2.4B Video VAE 直接输出像素，支持首帧 / 尾帧与同步音频；下一组自动恢复项目模型与 LoRA。仅支持纯文字 / 首帧 / 尾帧；不支持图片/视频/音频参考、RefMod、pins、ControlNet、窗口化、局部重绘/FaceFix、Extend、Remake、Latent/TaoMate、Guidance/SLG/Dial、Dials、Dub、无缝接力、外部音轨、FastH3 Omni。');
+  const dwdWrap = el('<div class="adv-field"><label>pi-H3 DWD 模式</label></div>');
+  const dwdSel = el(`<select id="pih3-dwd-mode"><option value="">请选择 pi-H3 DWD 模式…</option><option value="4step">4 步 DWD · 无 VAE</option><option value="2step">2 步 DWD · 无 VAE</option></select>`);
+  dwdSel.value = g.pih3_dwd || '';
+  dwdWrap.appendChild(dwdSel);
+  dwdCard.appendChild(dwdWrap);
+  const dwdHint = el(`<div class="muted adv-hint">${escHtml(pih3DwdHint(g.pih3_dwd))}</div>`);
+  dwdSel.onchange = () => { g.pih3_dwd = dwdSel.value; saveProject({ settings: st() }); dwdHint.textContent = pih3DwdHint(g.pih3_dwd); };
+  dwdCard.appendChild(dwdHint);
+  cardSyncers.push(() => { dwdSel.value = g.pih3_dwd || ''; dwdHint.textContent = pih3DwdHint(g.pih3_dwd); });
+
+  // FastH3 Omni 8-step PDD
+  const fastCard = addCard('fasth3', '🚀 FastH3 Omni（8 步 PDD 加速）', 'FastVideo FastH3 Omni（32-bin PDD）：临时切到 fasth3_*.safetensors checkpoint，不加载项目 LoRA；强制 steps=8、清除 knots（Comfy checkpoint 的 32-bin PDD head 未带 pdd_sigmas，Tela 无 steps 时会默认 6 步），并强制 euler / CFG 1 / shift 12/3 / spark。支持文本与有序图片/视频/音频参考（及 RefMod），下一普通任务自动恢复项目模型与 LoRA。首版不支持首帧/尾帧、pins、ControlNet、窗口化、局部重绘/FaceFix、Extend、Remake、Latent/TaoMate、Guidance/SLG/Dials、Dub、无缝接力与外部音轨。');
+  const fastWrap = el('<div class="adv-field"><label>FastH3 Omni 模式</label></div>');
+  const fastSel = el(`<select id="fasth3-mode"><option value="">请选择 FastH3 模式…</option><option value="on">FastH3 Omni · PDD 8 步</option></select>`);
+  fastSel.value = g.fasth3_omni || '';
+  fastWrap.appendChild(fastSel);
+  fastCard.appendChild(fastWrap);
+  const fastHintEl = el(`<div class="muted adv-hint">${escHtml(fastH3Hint(g.fasth3_omni))}</div>`);
+  fastSel.onchange = () => { g.fasth3_omni = fastSel.value; saveProject({ settings: st() }); fastHintEl.textContent = fastH3Hint(g.fasth3_omni); };
+  fastCard.appendChild(fastHintEl);
+  cardSyncers.push(() => { fastSel.value = g.fasth3_omni || ''; fastHintEl.textContent = fastH3Hint(g.fasth3_omni); });
+
+  // Plato Keys: small Qwen3-VL encoder + calibrated projection.
+  const platoCard = addCard('plato', '🧠 Plato Keys（小文本编码器）', '把 32B 文本编码器临时换成 Qwen3-VL-2B/4B/8B（HF BF16 目录，或本机已安装的 NVFP4 自包含编码器），并加载对应的 qwen3vl_*_to_h3_32b Ridge key；下一普通任务自动恢复项目 32B 编码器。仅支持普通生成组；暂不能与 Viggle Remake、AnyFlow 2.0、pi-H3 1.5 DWD、FastH3 Omni 同时使用，原生多镜头与 Latent 交接也会拒绝 Plato 组。');
+  const platoWrap = el('<div class="adv-field"><label>Plato Keys 模式</label></div>');
+  const platoProfiles = (models && models.plato_profiles) || [];
+  const platoOpts = ['<option value="">请选择 Plato 编码器模式…</option>'];
+  for (const m of ['2b', '4b', '8b']) {
+    const list = platoProfiles.filter(p => String(p.mode || '').toLowerCase() === m);
+    const base = list.find(p => String(p.quant || 'bf16').toLowerCase() === 'bf16');
+    platoOpts.push(`<option value="${escHtml(base?.id || m)}">${escHtml(`Qwen3-VL-${m.toUpperCase()} + Plato key${base ? '' : '（未安装）'}`)}</option>`);
+    for (const qp of list.filter(p => String(p.quant || 'bf16').toLowerCase() !== 'bf16')) {
+      const q = String(qp.quant || '').toLowerCase();
+      platoOpts.push(`<option value="${escHtml(qp.id || `${m}_${q}`)}">${escHtml(`Qwen3-VL-${m.toUpperCase()} ${q.toUpperCase()} + Plato key`)}</option>`);
+    }
+  }
+  const platoSel = el(`<select id="plato-mode">${platoOpts.join('')}</select>`);
+  platoSel.value = g.plato_mode || '';
+  platoWrap.appendChild(platoSel);
+  platoCard.appendChild(platoWrap);
+  const platoHintEl = el(`<div class="muted adv-hint">${escHtml(platoHint(g.plato_mode))}</div>`);
+  platoSel.onchange = () => { g.plato_mode = platoSel.value; saveProject({ settings: st() }); platoHintEl.textContent = platoHint(g.plato_mode); };
+  platoCard.appendChild(platoHintEl);
+  cardSyncers.push(() => { platoSel.value = g.plato_mode || ''; platoHintEl.textContent = platoHint(g.plato_mode); });
+
+  // 完整 Extend 续写
+  const extCard = addCard('extend', '⏩ 视频续写 Extend', '官方 --extend：把已有视频作为续写锚点；不开启本组“无缝衔接”时生效（二选一）。');
+  extCard.appendChild(_advFileBox(g, 'extend_video', '续写源视频', 'video/*', '视频文件默认锁开头；需要从尾部续写请勾选 :tail。'));
+  _advNum(extCard, g, '锁定帧数（留空=Tela 默认）', 'extend_frames', '', 'min="1"');
+  _advNum(extCard, g, '起始帧位 at=（留空不指定）', 'extend_at', '', 'min="0"');
+  _advCheck(extCard, g, '尾部续写（:tail）', 'extend_tail');
+  _advCheck(extCard, g, '不带音频（:no-audio）', 'extend_no_audio');
+  _advCheck(extCard, g, '宽松帧位（:soft）', 'extend_soft');
+
+  // ControlNet
+  const cnCard = addCard('control', '🕹 ControlNet 结构控制（姿态 / 深度 / 线稿）', '与窗口化、步缓存、ref-cache、ref-tokens pcrg、局部重绘/FaceFix 不兼容；Tela 会拒绝冲突组合。');
+  const cnList = (models && models.controlnet_models) || [];
+  const cnWrap = el('<div class="adv-field"><label>ControlNet 模型</label></div>');
+  const cnSel = el('<select></select>');
+  cnSel.innerHTML = `<option value="">请选择模型…</option>` +
+    cnList.map(f => `<option value="${escHtml(f.name)}">${escHtml(f.name)}${f.size_mb ? ' · ' + (f.size_mb / 1024).toFixed(2) + ' GB' : ''}</option>`).join('') +
+    (g.control_model && !cnList.some(f => f.name === g.control_model) ? `<option value="${escHtml(g.control_model)}">${escHtml(g.control_model)}</option>` : '');
+  cnSel.value = g.control_model || '';
+  cnSel.onchange = () => { g.control_model = cnSel.value; saveProject({ settings: st() }); };
+  cnWrap.appendChild(cnSel);
+  cnCard.appendChild(cnWrap);
+  cnCard.appendChild(_advFileBox(g, 'control_guide', '控制引导图/视频（姿态、深度、线稿）', 'image/*,video/*'));
+  _advNum(cnCard, g, '强度（默认 1.0）', 'control_strength', 1.0, 'step="0.05" min="0"', 'ControlNet 引导强度。');
+  _advNum(cnCard, g, '起始（默认 0）', 'control_start', 0.0, 'step="0.05" min="0" max="1"');
+  _advNum(cnCard, g, '结束（默认 1）', 'control_end', 1.0, 'step="0.05" min="0" max="1"');
+  if (!cnList.length) cnCard.appendChild(el('<div class="muted adv-hint">未找到 H3 ControlNet 模型：请把 *.safetensors 放到 models/model_patches/（或 ComfyUI 的 model_patches/）后刷新项目。</div>'));
+
+  // Viggle Remake（换人 / 视频编辑）
+  const remakeCard = addCard('remake', '🎭 Viggle Remake（换人 / 视频编辑）',
+    'Remake 需要专用完整模型：swap 模型做换人、edit 模型做视频编辑；官方 INT8 约 21 GB/个（全保真，本机已安装），低显存 INT4 约 11.77 GB/个。放到 models/diffusion_models/ 后刷新项目。开启后本组临时使用 Remake 模型和对应量化、停用项目 LoRA，下一组自动恢复项目原模型。');
+  const rmkList = (models && models.remake_models) || [];
+  const rmkWrap = el('<div class="adv-field"><label>Remake 专用模型</label></div>');
+  const rmkSel = el('<select></select>');
+  rmkSel.innerHTML = `<option value="">请选择 Remake 模型…</option>` +
+    rmkList.map(f => `<option value="${escHtml(f.path || f.name)}">${escHtml(f.name)}${f.size_mb ? ' · ' + (f.size_mb / 1024).toFixed(2) + ' GB' : ''}</option>`).join('') +
+    (g.remake_model && !rmkList.some(f => (f.path || f.name) === g.remake_model)
+      ? `<option value="${escHtml(g.remake_model)}">${escHtml(String(g.remake_model).split(/[\\/]/).pop())}</option>` : '');
+  rmkSel.value = g.remake_model || '';
+  rmkSel.onchange = () => { g.remake_model = rmkSel.value; saveProject({ settings: st() }); };
+  rmkWrap.appendChild(rmkSel);
+  remakeCard.appendChild(rmkWrap);
+  remakeCard.appendChild(el('<div class="muted adv-hint">本组「视频参考」必须恰好 1 个且带音轨（guide 视频），至少 1 个「图片参考」或视觉 RefMod 作角色表；guide 帧数需 ≥ 输出帧数。首帧/尾帧和中间帧锚定（pins）官方支持，Remake Edit 常用 pins 锁定关键帧。本组固定 euler / 6 步 / CFG 1 / 官方 knots / audio=forced / spark=on，keyframe-until 默认 0.9（可在首帧/尾帧卡片里覆盖）。本工作台要求 Remake 单独使用：暂不与 FaceFix、局部重绘画布/遮罩、ControlNet、窗口化、Guidance/SLG/Dial、Extend/无缝接力、Dub、prefix-noise-aug、外部音轨或音频模式组合。</div>'));
+  if (!rmkList.length) remakeCard.appendChild(el('<div class="muted adv-hint">未找到 Remake 模型。需要 viggle-remake-swap-int4.safetensors（换人）和/或 viggle-remake-edit-int4.safetensors（编辑），每个约 11.77 GB；官方 INT8 文件名为 viggle_remake_swap_pruned_int8_convrot.safetensors / viggle_remake_edit_pruned_int8_convrot.safetensors。放到 models/diffusion_models/ 后刷新页面。</div>'));
+
+  // 局部重绘 / FaceFix
+  const editCard = addCard('edit', '🖌 局部重绘 / FaceFix', '白色遮罩=重绘，黑色=保留，灰色=羽化混合；视频重绘可用“保留画布原声”。FaceFix 必须同时有画布和遮罩。');
+  editCard.appendChild(_advFileBox(g, 'edit_canvas', '画布（图片/视频）', 'image/*,video/*'));
+  editCard.appendChild(_advFileBox(g, 'edit_mask', '遮罩（灰度图/视频）', 'image/*,video/*'));
+  _advNum(editCard, g, '重绘强度 denoise（0–1，默认 1.0）', 'edit_denoise', 1.0, 'step="0.05" min="0" max="1"', '0.55–0.75 更保留原画布结构。');
+  const diffWrap = el('<div class="adv-field"><label>差分扩散 diff-diffusion</label><select><option value="auto">auto</option><option value="on">on</option><option value="off">off</option></select></div>');
+  const diffSel = diffWrap.querySelector('select');
+  diffSel.value = g.edit_diff || 'auto';
+  diffSel.onchange = () => { g.edit_diff = diffSel.value; saveProject({ settings: st() }); };
+  editCard.appendChild(diffWrap);
+  _advCheck(editCard, g, 'FaceFix 人脸裁切重绘', 'edit_facefix', '自动裁切遮罩并高细节重绘后羽化贴回；需要遮罩和画布。');
+  _advCheck(editCard, g, '保留画布原声（视频重绘）', 'edit_keep_audio', '把视频画布的原音轨作为 --audio。');
+  _advCheck(editCard, g, '遮罩反相（:invert）', 'edit_mask_invert');
+  _advNum(editCard, g, '遮罩扩张 grow（px）', 'edit_mask_grow', 0, 'min="0" max="256"');
+  _advNum(editCard, g, '遮罩羽化 feather（px）', 'edit_mask_feather', 0, 'min="0" max="256"');
+
+  // 长视频窗口化
+  const winCard = addCard('window', '🧵 长视频窗口化', '强制分窗减少显存占用；与 ControlNet、Remake、局部重绘/FaceFix、Guidance/SLG 等组合可能被 Tela 拒绝。');
+  _advNum(winCard, g, 'window-frames（每窗帧数，>0）', 'win_frames', 90, 'min="1"');
+  _advNum(winCard, g, 'window-overlap（重叠帧数）', 'win_overlap', 22, 'min="0"');
+  _advText(winCard, g, 'window-blend（auto / average / pin[:carry] / warmup[:steps[:carry]]）', 'win_blend', 'auto', 'auto');
+  const ropeWrap = el('<div class="adv-field"><label>window-rope</label><select><option value="local">local</option><option value="global">global</option></select></div>');
+  const ropeSel = ropeWrap.querySelector('select');
+  ropeSel.value = g.win_rope || 'local';
+  ropeSel.onchange = () => { g.win_rope = ropeSel.value; saveProject({ settings: st() }); };
+  winCard.appendChild(ropeWrap);
+
+  // 前缀噪声增强（原本与窗口化共用一张卡；独立成卡，避免一个开关同时改变两个功能）
+  const prefixCard = addCard('prefix', '🌫 前缀噪声增强（prefix-noise-aug）', '在窗口衔接处增加前缀噪声、配合 window-blend=pin 使用；与窗口化是独立功能，可单独启用。当前不会与 Dub、局部重绘画布/遮罩或 FaceFix 同用。');
+  _advNum(prefixCard, g, 'prefix-noise-aug（0–0.5；留空不生效）', 'prefix_noise_aug', '', 'step="0.01" min="0" max="0.5"', '填写大于 0 的值后生效，例如 0.1；本卡片关闭时不会提交该字段。');
+
+  // Latent upscaler / two-stage refine
+  const luCard = addCard('latent', '🧠 潜空间放大 / 两阶段精修（Latent Upscaler）',
+    '在采样中途把视频 latent 放大后再继续采样，能生成新的细节；成本约为普通渲染的 2–4 倍。尺寸/倍率留空默认 2×。TaoMate-RefVSR 需要 Ref2VA 主模型 + upsampler.safetensors + adapter.safetensors，可点下方「推荐参数」按钮；给已有视频做 2K 超分时上传到「参考超分源视频」并添加参考图，且把本组帧数设为源视频帧数。split 需要 S1+S2 等于本组总步数，且不能与窗口化/ControlNet 同时使用；本工作台暂不与局部重绘/FaceFix、Remake、Extend、Dub 组合。');
+  const luModeWrap = el('<div class="adv-field"><label>Latent Upscaler 模式</label><select>' +
+    '<option value="">请选择 Latent Upscaler 模式…</option>' +
+    '<option value="refine">放大 + 精修（:denoise / :steps）</option>' +
+    '<option value="split">两阶段拆分（S1+S2，需总步数匹配）</option>' +
+    '<option value="upscale_only">只放大 latent（不二次采样）</option>' +
+    '<option value="same_size">同尺寸精修（none:denoise，不加载放大器）</option>' +
+    '</select></div>');
+  const luModeSel = luModeWrap.querySelector('select');
+  const luModeValues = ['refine', 'split', 'upscale_only', 'same_size'];
+  luModeSel.value = luModeValues.includes(String(g.lu_mode || '')) ? g.lu_mode : '';
+  luCard.appendChild(luModeWrap);
+  const luList = (models && models.latent_upscale_models) || [];
+  const luWrap = el('<div class="adv-field"><label>Latent 放大器模型</label></div>');
+  const luSel = el('<select></select>');
+  luSel.innerHTML = `<option value="">请选择模型…</option>` +
+    luList.map(f => `<option value="${escHtml(f.name)}">${escHtml(f.name)}${f.size_mb ? ' · ' + (f.size_mb / 1024).toFixed(2) + ' GB' : ''}</option>`).join('') +
+    (g.lu_model && !luList.some(f => f.name === g.lu_model) ? `<option value="${escHtml(g.lu_model)}">${escHtml(g.lu_model)}</option>` : '');
+  luSel.value = g.lu_model || '';
+  luSel.onchange = () => { g.lu_model = luSel.value; saveProject({ settings: st() }); };
+  luWrap.appendChild(luSel);
+  luCard.appendChild(luWrap);
+  const syncLuCard = () => {
+    luSel.disabled = !luModeSel.value || luModeSel.value === 'off' || luModeSel.value === 'same_size';
+  };
+  luModeSel.onchange = () => {
+    g.lu_mode = luModeSel.value;
+    syncLuCard();
+    saveProject({ settings: st() });
+  };
+  syncLuCard();
+  cardSyncers.push(() => {
+    luModeSel.value = luModeValues.includes(String(g.lu_mode || '')) ? g.lu_mode : '';
+    syncLuCard();
+  });
+  _advText(luCard, g, '目标尺寸 size（WxH，可空，如 960x960）', 'lu_size', '', '960x544', '与“放大倍率”二选一；宽高需为 32 的倍数；留空用默认 2×。');
+  _advText(luCard, g, '放大倍率 scale（如 1.5 / 2，可空）', 'lu_scale', '', '2');
+  _advText(luCard, g, '两阶段步数 S1+S2（split 模式必填，如 6+2）', 'lu_split', '', '6+2', 'S1+S2 必须等于本组当前采样总步数（项目步数或自定义 knots 的步数）。');
+  _advNum(luCard, g, '精修 denoise（0 < d ≤ 1；refine/same_size 必填）', 'lu_denoise', '', 'step="0.05" min="0.01" max="1"', '0.3–0.5 更保守；同尺寸精修必须填写。');
+  _advNum(luCard, g, '阶段 2 步数 steps（可选；refine/same_size 用）', 'lu_steps', '', 'min="1" max="1000"', '填了 denoise 时可以指定精修步数；split/只放大模式不要填。');
+  _advText(luCard, g, '阶段 2 采样器 sampler（可选，如 euler）', 'lu_sampler', '', 'euler', '仅 refine / split / same_size 有效；留空沿用本组采样器。');
+  _advNum(luCard, g, '阶段 2 Spark warmup（0–1，可选）', 'lu_spark_warmup', '', 'step="0.05" min="0" max="1"');
+  const refvsrAdapters = (models && models.taomate_adapters) || [];
+  const refvsrUps = (models && models.taomate_upsamplers) || [];
+  const refvsrAdapterWrap = el('<div class="adv-field"><label>TaoMate / RefVSR adapter LoRA（选中后本组只加载该 adapter，临时停用项目 LoRA）</label></div>');
+  const refvsrAdapterSel = el('<select></select>');
+  refvsrAdapterSel.innerHTML = `<option value="">不使用（普通潜空间放大）</option>` +
+    refvsrAdapters.map(f => `<option value="${escHtml(f.path || f.name)}">${escHtml(f.rel || f.name)}${f.size_mb ? ' · ' + (f.size_mb / 1024).toFixed(2) + ' GB' : ''}</option>`).join('') +
+    (g.lu_adapter && !refvsrAdapters.some(f => (f.path || f.name) === g.lu_adapter)
+      ? `<option value="${escHtml(g.lu_adapter)}">${escHtml(_fileNameOf(g.lu_adapter))}</option>` : '');
+  refvsrAdapterSel.value = g.lu_adapter || '';
+  refvsrAdapterSel.onchange = () => { g.lu_adapter = refvsrAdapterSel.value || null; saveProject({ settings: st() }); };
+  refvsrAdapterWrap.appendChild(refvsrAdapterSel);
+  luCard.appendChild(refvsrAdapterWrap);
+  luCard.appendChild(_advFileBox(g, 'lu_canvas', '参考超分源视频（TaoMate-RefVSR 可选）', 'video/*',
+    '给已有视频做 RefVSR 2K 超分时上传；需选择 TaoMate upsampler + adapter，模式选「放大 + 精修」，并在本组添加参考图片。上传后会自动把本组帧数对齐到源视频帧数（Tela 配置为 full_clip）；留空则先生成再放大。',
+    async (val, gg) => {
+      try {
+        const info = await api.probeVideo(val.path);
+        const src = Math.round(Number(info.frames) || (Number(info.duration) || 0) * (Number(info.fps) || 24));
+        if (Number.isFinite(src) && src > 0) {
+          const snapped = snapFrames(src);
+          gg.frames = snapped;
+          toast(`已按源视频设置本组帧数：${snapped}（源 ${src} 帧）`, 'ok', 5000);
+        }
+      } catch (e) { toast(`读取源视频帧数失败：${e.message}`, 'warn', 5000); }
+    }));
+  const luQuick = el('<button type="button" class="btn small ghost" style="margin-top:6px">⚡ 应用 TaoMate-RefVSR 推荐参数</button>');
+  luQuick.onclick = () => {
+    const up = refvsrUps[0];
+    const ad = refvsrAdapters[0];
+    if (!up || !ad) {
+      toast('未找到 TaoMate 权重：请把 upsampler.safetensors 放到 models/latent_upscale_models/，把 adapter.safetensors 放到 models/loras/TaoMate-RefVSR/ 后刷新项目', 'warn', 7000);
+      return;
+    }
+    advSetEnabled(g, 'latent', true);
+    g.lu_mode = 'refine';
+    g.lu_model = up.name;
+    g.lu_adapter = ad.path || ad.name;
+    g.lu_denoise = 0.5;
+    g.lu_steps = 2;
+    g.lu_scale = 2;
+    g.lu_size = null;
+    g.lu_split = null;
+    g.lu_sampler = '';
+    g.lu_spark_warmup = null;
+    saveProject({ settings: st() });
+    renderGroups();
+    toast('已套用 TaoMate-RefVSR 推荐参数：refine / denoise 0.5 / steps 2 / x2 / adapter；可再上传参考超分源视频', 'ok', 6500);
+  };
+  luCard.appendChild(luQuick);
+  if (!refvsrAdapters.length || !refvsrUps.length) luCard.appendChild(el('<div class="muted adv-hint">TaoMate-RefVSR 需要 upsampler.safetensors（models/latent_upscale_models）与 adapter.safetensors（models/loras/TaoMate-RefVSR）两者都安装；缺少时推荐参数按钮只提示，不影响普通 Latent Upscaler。</div>'));
+  if (!luList.length) luCard.appendChild(el('<div class="muted adv-hint">未找到 latent upscaler：请把 minimax_h3_latent_upscaler_3d_*.safetensors 放到 models/latent_upscale_models/（或 ComfyUI 同名目录）后刷新。</div>'));
+
+  // 音频模式
+  const audioCard = addCard('audio', '🔊 音频模式（高级覆盖）', '有独立音频参考时，由参考区的「音频驱动（口播）」开关决定：关闭=音色参考（按提示词台词生成），开启=直接口播/对口型；该开关是整组切换，Tela 0.6.1 不支持同次生成里部分音频口播、部分音频作音色参考。本卡片只控制这里的音频模式 / 外部音轨 / Dub 覆盖；关闭卡片不会禁用基础音频生成，也不会改变「音频驱动（口播）」。只有本卡片启用时，这里的 none 才会让本组静音。');
+  const amWrap = el('<div class="adv-field"><label>音频模式</label><select><option value="auto">自动（推荐）</option><option value="generate">generate · 生成（音色参考 / 提示词台词）</option><option value="forced">forced · 强制用参考视频音轨 / 口播</option><option value="none">none · 不用音频</option></select></div>');
+  const amSel = amWrap.querySelector('select');
+  amSel.value = ['auto', 'generate', 'forced', 'none'].includes(String(g.audio_mode || '')) ? g.audio_mode : 'auto';
+  amSel.onchange = () => { g.audio_mode = amSel.value; saveProject({ settings: st() }); };
+  audioCard.appendChild(amWrap);
+  cardSyncers.push(() => {
+    amSel.value = ['auto', 'generate', 'forced', 'none'].includes(String(g.audio_mode || '')) ? g.audio_mode : 'auto';
+  });
+  audioCard.appendChild(_advFileBox(g, 'audio_custom', '外部音轨（可选）', 'audio/*', '上传后优先作为 --audio 使用（音频模式 none/forced 除外）。'));
+  _advText(audioCard, g, '音轨区间（秒，如 0-3；可空）', 'audio_range', '', '0-3');
+  audioCard.appendChild(_advFileBox(g, 'dub_video', '仅配音 Dub 源视频（可选）', 'video/*', '给已有视频配上提示词描述的声音（Tela --dub）；与部分高级选项互斥，以引擎校验为准。'));
+
+  // Guidance / SLG / dial
+  const gdCard = addCard('guidance', '🎚 Guidance / SLG / Dial（高级采样，可选）', '直接填写 Tela 官方语法；不确定就留空。需要 CFG>1 时请填负向词（项目设置）。');
+  _advText(gdCard, g, 'guidance', 'guidance', '', '例如 off / linear / zero-star / tcfg / apg / norm=1.0');
+  _advText(gdCard, g, 'slg', 'slg', '', '例如 7,8,9:scale=2.5:range=0.1..0.5');
+  _advText(gdCard, g, 'dial', 'dial', '', '例如 name:0.5:hold（单个 dial）');
+
+  // H3 Dials steering rack
+  const dialCard = addCard('dials', '🎛 H3 Dials（转向向量 / Dial Rack）', '从已安装的 MiniMax H3 Dials 中选择转向向量：负强度向 A 侧、正强度向 B 侧；hold 与其他 Dial 正交化。可叠加多个 Dial；与原始 dial 文本框二选一，且不能与 Viggle Remake / AnyFlow / DWD / FastH3 Omni / 窗口化 / ControlNet / 局部重绘 / 原生多镜头同时使用。极端强度可能改变身份、动作或音频，建议从小值试起。');
+  g.dial_rack = Array.isArray(g.dial_rack) ? g.dial_rack : [];
+  const dialList = (models && models.dials) || [];
+  if (g.dial_rack.length) {
+    const rackBox = el('<div class="col" style="gap:6px"></div>');
+    g.dial_rack.forEach((d, i) => {
+      const row = el('<div class="row" style="gap:6px;align-items:center;flex-wrap:wrap"></div>');
+      const sel = el('<select class="dial-row-name" style="min-width:190px"></select>');
+      sel.innerHTML = `<option value="">请选择 Dial…</option>` +
+        dialList.map(f => `<option value="${escHtml(f.name)}">${escHtml(String(f.name || '').replace(/\.safetensors$/i, ''))}</option>`).join('') +
+        (d.name && !dialList.some(f => f.name === d.name) ? `<option value="${escHtml(d.name)}">${escHtml(d.name)}（未安装）</option>` : '');
+      sel.value = d.name || '';
+      sel.onchange = () => { d.name = sel.value; saveProject({ settings: st() }); };
+      const stIn = el('<input type="number" class="dial-row-strength" step="0.05" min="-10" max="10" style="width:92px" title="强度的负值/正值方向不同；建议先用 ±0.5 试验">');
+      stIn.value = (d.strength === undefined || d.strength === null || String(d.strength).trim() === '') ? '1' : String(d.strength);
+      stIn.onchange = () => {
+        const v = Number(stIn.value);
+        d.strength = Number.isFinite(v) ? v : 1;
+        saveProject({ settings: st() });
+      };
+      const holdWrap = el('<label class="row" style="gap:4px;white-space:nowrap"><input type="checkbox" class="dial-row-hold"> hold</label>');
+      holdWrap.querySelector('input').checked = !!d.hold;
+      holdWrap.querySelector('input').onchange = (ev) => { d.hold = !!ev.target.checked; saveProject({ settings: st() }); };
+      const rm = el('<button type="button" class="btn small ghost">移除</button>');
+      rm.onclick = () => {
+        g.dial_rack.splice(i, 1);
+        saveProject({ settings: st() });
+        renderGroups();
+      };
+      row.append(sel, stIn, holdWrap, rm);
+      rackBox.appendChild(row);
+    });
+    dialCard.appendChild(rackBox);
+  } else {
+    dialCard.appendChild(el('<div class="muted adv-hint">还没有 Dial。点击下方「添加 Dial」，从 models/dials/ 选择一个转向向量。</div>'));
+  }
+  const addDial = el('<button type="button" class="btn small" id="dial-rack-add" style="align-self:flex-start">＋ 添加 Dial</button>');
+  addDial.disabled = !dialList.length;
+  addDial.onclick = () => {
+    if (!dialList.length) { toast('未找到 H3 Dials 模型：请把 *.safetensors 放到 models/dials/ 后刷新', 'warn'); return; }
+    if (g.dial_rack.length >= 8) { toast('Dial Rack 最多 8 个 Dial', 'warn'); return; }
+    g.dial_rack.push({ name: dialList[0].name, strength: 1, hold: false });
+    saveProject({ settings: st() });
+    renderGroups();
+  };
+  dialCard.appendChild(addDial);
+  if (!dialList.length) dialCard.appendChild(el('<div class="muted adv-hint">未找到 H3 Dials：请把官方 dial *.safetensors 放到 models/dials/ 后刷新项目。</div>'));
+
+  // Reference token pruning / VLM drop / conditioning pixel budgets
+  const refAdvCard = addCard('refadv', '🔎 参考素材高级控制（pcrg / codec / VLM drop / 像素预算）', '覆盖项目级 ref-tokens，并为本组设置 VLM 侧 drop 与参考编码像素预算。pcrg 是训练无关的参考 token 剪枝；codec 使用 CodecOPSD :ref LoRA + codec_gazer 引擎（本机已启用，选中后自动加载 ref LoRA）。ControlNet 不能与 pcrg/codec 同用；pcrg/codec 不支持窗口化；其余组合以 Tela 预检为准。guide-megapixels 只作用于视频参考，sheet-megapixels 作用于图片参考；单素材的 :Xmp/:WxH 仍优先。');
+  const rtWrap = el('<div class="adv-field"><label>参考 token 剪枝 ref-tokens（按组覆盖）</label></div>');
+  const rtSel = el(`<select id="refadv-tokens"><option value="">使用项目默认</option><option value="full">full（不剪枝）</option><option value="pcrg">pcrg（训练无关剪枝）</option><option value="codec">codec（CodecOPSD 参考剪枝）</option></select>`);
+  rtSel.value = g.ref_tokens || '';
+  rtSel.onchange = () => { g.ref_tokens = rtSel.value; saveProject({ settings: st() }); };
+  rtWrap.appendChild(rtSel);
+  refAdvCard.appendChild(rtWrap);
+  const vlmWrap = el('<div class="adv-field"><label>VLM 侧 drop（ref-vlm-drop）</label></div>');
+  const vlmSel = el(`<select id="refadv-vlm-drop"><option value="">使用项目/引擎默认</option><option value="on">on · 启用 VLM 侧 drop</option><option value="off">off · 保留 VLM 侧参考 token</option></select>`);
+  vlmSel.value = g.ref_vlm_drop || '';
+  vlmSel.onchange = () => { g.ref_vlm_drop = vlmSel.value; saveProject({ settings: st() }); };
+  vlmWrap.appendChild(vlmSel);
+  refAdvCard.appendChild(vlmWrap);
+  _advNum(refAdvCard, g, 'guide-megapixels（视频参考像素预算；留空默认 0.23）', 'guide_megapixels', '', 'id="refadv-guide-mp" step="0.01" min="0.01" placeholder="默认 0.23"', '只作用于 --ref 视频；单素材 :Xmp/:WxH 优先。');
+  _advNum(refAdvCard, g, 'sheet-megapixels（图片参考像素预算；留空=生成面积）', 'sheet_megapixels', '', 'id="refadv-sheet-mp" step="0.01" min="0.01" placeholder="默认=生成像素面积"', '作用于所有 --ref 图片；单素材 :Xmp/:WxH/:max 优先。');
+  refAdvCard.appendChild(_advFileBox(g, 'ref_mask', '参考保留遮罩 ref-mask（非黑区域强制保留）', 'image/*,video/*',
+    '配合本组 ref-tokens=pcrg 或 codec 使用：白/灰像素强制保留对应参考 token（黑=不强制）。作用于首个视频参考；需要且只能有一个视频参考，窗口化 / ControlNet / 原生多镜头不能同用。'));
+
+  // Cache / kernel / spectral fine options (per-group overrides)
+  const cacheCard = addCard('cache', '⚡ 缓存 / 内核 / Spectral 细项（按组覆盖）', '按组覆盖 Tela 的 step-cache、块级 KV reuse、ref-cache（含 dna:N）、SwiGLU 量化内核、Spark reblock 复用与 Spectral Tracing 细项；留空使用项目/引擎默认。步缓存与 ref-cache 不能与 ControlNet 同用；Spectral 与窗口化、Remake、Extend、Guidance/SLG、局部重绘、ControlNet、Latent Upscaler、keyframe-until 等冲突，具体以 Tela 预检为准。');
+  _advSelect(cacheCard, g, 'step-cache（按组覆盖）', 'step_cache', [
+    ['', '默认（跟随项目/引擎）'], ['off', 'off'], ['reuse', 'reuse'], ['tea', 'tea'], ['taylor', 'taylor'],
+    ['reuse+tea', 'reuse+tea'], ['reuse+taylor', 'reuse+taylor'], ['liteca', 'liteca'],
+  ], '', 'liteca 适用于 10+ 步确定性 ODE 调度；要与块级 reuse 组合请选 reuse+tea / reuse+taylor（Tela 按 JSON 键排序解析，单独 tea/taylor 会关闭 reuse）。');
+  _advNum(cacheCard, g, 'step-cache-thresh（TEA/Taylor 阈值，留空默认 0.22）', 'step_cache_thresh', '', 'step="0.01" min="0.0001" placeholder="默认 0.22"', '需为正有限数。');
+  _advNum(cacheCard, g, 'step-cache-alpha（Taylor 系数 -1..2，留空默认 -0.15）', 'step_cache_alpha', '', 'step="0.01" min="-1" max="2" placeholder="默认 -0.15"');
+  _advSelect(cacheCard, g, '块级 KV reuse（--reuse）', 'reuse', [['', '默认（off）'], ['on', 'on'], ['off', 'off']], '', 'on 时默认复用 60% blocks，并在 step-cache=off 时切换为 reuse；固定深度请把 reuse-schedule 设为 flat。');
+  _advNum(cacheCard, g, 'reuse-blocks（显式复用深度，0=关闭）', 'reuse_blocks', '', 'step="1" min="0" placeholder="默认 0（交给 --reuse）"', 'adaptive 调度会覆盖显式 reuse-blocks；固定深度请配合 reuse-schedule=flat。');
+  _advNum(cacheCard, g, 'reuse-anchor（从第几步开始复用）', 'reuse_anchor', '', 'step="1" min="0" placeholder="默认 0"');
+  _advSelect(cacheCard, g, 'reuse-schedule', 'reuse_schedule', [['', '默认'], ['adaptive', 'adaptive'], ['flat', 'flat']], '', 'adaptive 使用默认渐进复用比例并忽略显式 reuse-blocks；flat 保留固定深度。');
+  _advText(cacheCard, g, 'ref-cache（按组覆盖）', 'ref_cache', '', '默认 / off / auto / dna / dna:N', 'DnA source-KV 缓存；auto 需要 ≥35% 可复用 ref token；dna:N 指定 DnA 步数（N 为正整数）。');
+  _advSelect(cacheCard, g, 'swiglu-quant', 'swiglu_quant', [['', '默认（on）'], ['on', 'on'], ['off', 'off']]);
+  _advSelect(cacheCard, g, 'spark-reblock-reuse', 'spark_reblock_reuse', [['', '默认（on）'], ['on', 'on'], ['off', 'off']]);
+  _advText(cacheCard, g, 'spectral（按组覆盖）', 'spectral', '', '默认 / off / on / speed / on:0.12:0.5', '支持 on|speed[:delta[:min_scale]]；与窗口化、Remake、Extend、Guidance/SLG、局部重绘、ControlNet、Latent Upscaler 等不兼容。');
+
+  // Spark warmup / row threshold / output video encoding (per-group overrides)
+  const tuneCard = addCard('tune', '🚀 Spark 细项 / 输出编码（按组覆盖）', '按组覆盖 Tela 的 Spark 暖启动比例、最小稀疏行数与视频编码器/预设；留空使用项目/引擎默认。spark-warmup 默认 0.2（0 关闭暖启动），spark-min-rows 默认 12288（0 关闭阈值）；video-codec 支持 libx264 / h264_nvenc / auto，video-preset 需与 codec 匹配。');
+  _advNum(tuneCard, g, 'Spark warmup（0–1，留空默认 0.2）', 'spark_warmup', '', 'step="0.01" min="0" max="1" placeholder="默认 0.2"');
+  _advNum(tuneCard, g, 'Spark min rows（非负整数，0=关闭阈值）', 'spark_min_rows', '', 'step="1" min="0" placeholder="默认 12288"');
+  _advSelect(tuneCard, g, 'video-codec（输出编码器）', 'video_codec', [['', '使用项目/引擎默认'], ['libx264', 'libx264（CPU）'], ['h264_nvenc', 'h264_nvenc（NVENC）'], ['auto', 'auto']]);
+  _advText(tuneCard, g, 'video-preset（编码预设，可选）', 'video_preset', '', '例如 medium / p4', 'libx264 常用 ultrafast..placebo；h264_nvenc 常用 p1..p7。与 codec 不匹配时 Tela 会拒绝。');
+
+  // Native RefMod
+  const rmCard = addCard('refmod', '🧩 RefMod（已烘焙参考潜变量）', '选择已烘焙的 RefMod，比每次重新编码图片/视频/音频参考更快；可在顶栏「🧩 RefMod」管理/烘焙。');
+  const rmItems = (refmods && refmods.items) || [];
+  const rmWrap = el('<div class="adv-field"><label>使用 RefMod</label></div>');
+  const rmSel = el('<select></select>');
+  rmSel.innerHTML = `<option value="">不使用</option>` +
+    rmItems.map(x => `<option value="${escHtml(x.id)}">${escHtml(x.name || x.id)}${x.size_mb ? ' · ' + x.size_mb + ' MB' : ''}</option>`).join('') +
+    (g.refmod_name && !rmItems.some(x => x.id === g.refmod_name) ? `<option value="${escHtml(g.refmod_name)}">${escHtml(g.refmod_name)}</option>` : '');
+  rmSel.value = g.refmod_name || '';
+  rmSel.onchange = () => { g.refmod_name = rmSel.value || null; saveProject({ settings: st() }); };
+  rmWrap.appendChild(rmSel);
+  rmCard.appendChild(rmWrap);
+  _advNum(rmCard, g, '强度（默认 1.0）', 'refmod_strength', 1.0, 'step="0.05" min="0" max="1"');
+  _advNum(rmCard, g, '重复份数 copies（1–10）', 'refmod_copies', 1, 'step="1" min="1" max="10"');
+  if (!rmItems.length) rmCard.appendChild(el('<div class="muted adv-hint">还没有 RefMod：点击顶栏 🧩 RefMod 按钮，上传参考素材烘焙一个。</div>'));
+
+  refreshAdv = (opts = {}) => {
+    for (const fn of cardSyncers) {
+      try { fn(); } catch { /* keep the card usable even if a hint fails */ }
+    }
+    details.querySelectorAll('.adv-card[data-adv-mod]').forEach(card => {
+      const key = card.dataset.advMod || '';
+      const on = advEnabled(g, key);
+      const hasData = advModuleHasData(g, key);
+      card.classList.toggle('adv-off', !on);
+      const sw = card.querySelector('.adv-switch input');
+      if (sw) sw.checked = on;
+      const state = card.querySelector('.adv-state');
+      if (state) {
+        state.hidden = !on && !hasData;
+        state.textContent = on ? '已启用' : (hasData ? '参数保留' : '');
+        state.className = `adv-state ${on ? 'on' : (hasData ? 'preserved' : 'off')}`;
+      }
+      const hint = card.querySelector('.adv-card-hint');
+      if (hint) hint.hidden = !on;
+      const body = card.querySelector('.adv-body');
+      if (body) {
+        body.hidden = !on;
+        body.inert = !on;
+        if (on) body.removeAttribute('aria-hidden');
+        else body.setAttribute('aria-hidden', 'true');
+      }
+    });
+    const enabled = ADV_MODULE_DEFS.filter(m => advEnabled(g, m.key));
+    const kept = ADV_MODULE_DEFS.filter(m => !advEnabled(g, m.key) && advModuleHasData(g, m.key));
+    summaryBadge.textContent = enabled.length ? `已启用 ${enabled.length} 项` : '未启用';
+    summaryBadge.classList.toggle('on', enabled.length > 0);
+    const chip = (m, isOn) => {
+      const detail = advModuleDetail(g, m.key);
+      return `<span class="adv-chip ${isOn ? 'on' : 'preserved'}" title="${escHtml(detail || m.label)}">${isOn ? '✓' : '○'} ${escHtml(m.label)}${detail ? ` <span class="adv-chip-mode">· ${escHtml(detail)}</span>` : ''}</span>`;
+    };
+    let html = '';
+    if (enabled.length) {
+      html += `<div class="adv-summary-group"><span class="adv-summary-label">本次启用</span><div class="adv-chips">${enabled.map(m => chip(m, true)).join('')}</div></div>`;
+    } else {
+      html += '<div class="adv-summary-none">本次未启用任何高级模块，将按普通生成提交。</div>';
+    }
+    if (kept.length) {
+      html += `<div class="adv-summary-group"><span class="adv-summary-label">未启用但保留</span><div class="adv-chips">${kept.map(m => chip(m, false)).join('')}</div></div>`;
+    }
+    summaryEl.innerHTML = html;
+    if (opts.pending) {
+      resultEl.hidden = false;
+      resultEl.className = 'adv-apply-result pending';
+      resultEl.textContent = '● 设置已修改，尚未重新校验。点击「应用并校验」确认当前启用项；提交生成时仍会按同一规则自动校验。';
+    } else if (opts.clearResult) {
+      resultEl.hidden = true;
+      resultEl.textContent = '';
+      resultEl.className = 'adv-apply-result';
+    }
+  };
+  details.addEventListener('change', (e) => {
+    if (!e.target.closest('.adv-card')) return;
+    refreshAdv({ pending: true });
+  });
+  applyBtn.onclick = async () => {
+    applyBtn.disabled = true;
+    applyBtn.textContent = '正在保存并校验…';
+    resultEl.hidden = false;
+    resultEl.className = 'adv-apply-result pending';
+    resultEl.textContent = '正在保存并校验当前启用项…';
+    syncPromptEditor(g);
+    saveProject({ settings: st() });
+    await flushSave();
+    refreshAdv();
+    if (_saveState === 'error') {
+      resultEl.className = 'adv-apply-result err';
+      resultEl.textContent = `保存失败，校验未完成：${_lastSaveError || '请稍后重试'}`;
+      toast(`高级设置保存失败：${_lastSaveError || '请稍后重试'}`, 'err', 6500);
+    } else {
+      const err = groupParamError(g, { skipPrompt: true });
+      const warnings = advModuleWarnings(g);
+      if (err) {
+        resultEl.className = 'adv-apply-result err';
+        resultEl.innerHTML = `<b>已保存，但校验未通过：</b>${escHtml(err)}`;
+        toast(`高级设置未通过校验：${err}`, 'warn', 6500);
+      } else if (warnings.length) {
+        resultEl.className = 'adv-apply-result warn';
+        resultEl.innerHTML = `<b>✓ 已保存并应用；有 ${warnings.length} 项已启用模块当前不会生效：</b>` +
+          `<div class="adv-apply-warn-list">${warnings.map(w => `<div>• ${escHtml(w)}</div>`).join('')}</div>`;
+        toast(`高级设置已应用；有 ${warnings.length} 项当前不会生效，详情见面板内提示`, 'warn', 6500);
+      } else {
+        resultEl.className = 'adv-apply-result ok';
+        resultEl.textContent = '✓ 已保存并应用，高级设置校验通过。提交本组时只会发送「本次启用」摘要中的高级模块。';
+        toast('本组高级设置已应用并通过校验', 'ok', 3600);
+      }
+    }
+    applyBtn.disabled = false;
+    applyBtn.textContent = '✓ 应用并校验本组高级设置';
+  };
+  refreshAdv({ clearResult: true });
+
+  return details;
+}
+
 function s_gen_count() { return (st().gen_groups || []).length; }
 
 function refreshRelaySourceLabels() {
@@ -2593,9 +3590,32 @@ function renderGroupRefs(g, wrap) {
     const label = { image: '图片参考', video: '视频参考', audio: '音频参考' }[kind];
     const arr = g.refs[kind] ||= [];
     const acc = kind === 'image' ? '语义引导' : kind === 'video' ? '内容/动作' : '音色/音轨';
-    const sec = el(`<div class="ref-drop-sec" data-ref-kind="${kind}"><label>${label} (${arr.length}/${LIMITS[kind]}) · ${acc} &lt;${tagOf(kind)} n&gt;</label>
-      <div class="row" style="flex-wrap:wrap;gap:6px"></div></div>`);
+    const isAudio = kind === 'audio';
+    const driveOn = isAudio && !!g.audio_ref_drive;
+    const sec = el(`<div class="ref-drop-sec" data-ref-kind="${kind}">
+      <div class="ref-drop-head">
+        <label>${label} (${arr.length}/${LIMITS[kind]}) · ${acc} &lt;${tagOf(kind)} n&gt;</label>
+        ${kind === 'video' ? '<span class="muted ref-head-tip">⚙ 设置可开关视频音轨</span>' : ''}
+        ${isAudio ? `<label class="audio-drive-switch${driveOn ? ' on' : ''}" title="Tela 0.6.1 只能整组切换（不能对每个音频单独设置）。关闭：上传音频只作为音色/声线参考，按提示词台词生成；开启：上传音频直接作为口播音轨，人物按音频内容对口型（只允许 1 个音频参考）。">
+          <input type="checkbox" class="audio-drive-cb" ${driveOn ? 'checked' : ''}>
+          <span class="audio-drive-track" aria-hidden="true"></span>
+          <span>音频驱动（口播）</span>
+        </label>` : ''}
+      </div>
+      ${isAudio ? `<div class="muted audio-drive-note">${arr.length
+        ? (driveOn ? '整组模式：当前直接口播，视频按上传音频内容对口型。' : '整组模式：当前音色参考，人物用这个声线说提示词里的台词。')
+        : '先上传音频参考；整组切换：关闭=音色参考，开启=直接口播/对口型。'}</div>` : ''}
+      <div class="row" style="flex-wrap:wrap;gap:6px"></div>
+    </div>`);
     const list = sec.querySelector('.row');
+    const driveCb = sec.querySelector('.audio-drive-cb');
+    if (driveCb) {
+      driveCb.onchange = () => {
+        g.audio_ref_drive = driveCb.checked;
+        saveProject({ settings: st() });
+        renderGroupRefs(g, wrap);
+      };
+    }
     arr.forEach((r, i) => {
       if (r.uploading) {
         list.appendChild(el(`<div class="ref-chip" data-idx="${i}" style="opacity:.55"><span class="spin"></span>
@@ -2606,11 +3626,16 @@ function renderGroupRefs(g, wrap) {
         : kind === 'video' ? `<video src="${r.prep_url || r.url}#t=0.5" preload="metadata" muted style="width:52px;height:30px;object-fit:cover;border-radius:4px;background:#000"></video>`
         : `<img src="${r.url}">`;
       const badges = [r.mp, r.trim_start != null ? `${r.trim_start}s~${r.trim_end ?? '末'}s` : '', r.fps ? r.fps + 'fps' : '',
-        kind === 'video' && r.include_audio === false ? '仅画面' : ''].filter(Boolean);
+        kind === 'video' && r.include_audio === false ? '仅画面' : '',
+        kind === 'audio' ? (g.audio_ref_drive ? '口播驱动' : '音色参考') : '',
+        r.prompt_only ? '仅提示词' : '', r.scope_windows ? 'w' + r.scope_windows : ''].filter(Boolean);
+      const cfgTitle = kind === 'video' ? '截取 / 分辨率 / 是否参考视频音频设置'
+        : kind === 'audio' ? '截取范围 / 音频设置'
+        : '截取 / 分辨率设置';
       const chip = el(`<div class="ref-chip" data-idx="${i}" title="拖动可调整顺序，影响 <${tagOf(kind)} n> 编号">${thumb}
         <button type="button" class="ref-insert" title="点击把 &lt;${tagOf(kind)} ${i + 1}&gt; 插入到提示词当前光标位置">&lt;${tagOf(kind)} ${i + 1}&gt;</button>
         ${badges.length ? `<span class="pin" style="color:var(--acc)">${badges.join(' · ')}</span>` : ''}
-        <span class="cfgbtn" style="cursor:pointer;padding:0 2px" title="截取/分辨率设置">⚙</span>
+        <span class="cfgbtn" style="cursor:pointer;padding:0 2px" title="${cfgTitle}">⚙</span>
         <span class="rm" title="移除">✕</span></div>`);
       const ins = chip.querySelector('.ref-insert');
       ins.onmousedown = (e) => e.preventDefault();   // keep the caret in the prompt editor
@@ -2732,8 +3757,128 @@ function _parseCustomKnots(raw) {
   return { ok: true, vals, csv: vals.join(','), steps: vals.length - 1 };
 }
 
-function groupParamError(g) {
-  if (!g.prompt || !g.prompt.trim()) return '请先写提示词';
+function anyflow2Config(mode) {
+  const m = String(mode || '').trim().toLowerCase();
+  if (!m) return null;
+  const list = (models && models.anyflow2_adapters) || [];
+  const re = m === 'ref2va' ? /ref2va/i : (m === 't2va' ? /t2va/i : null);
+  if (!re) return null;
+  const adapter = list.find(f => re.test(f.name || '') || re.test(f.path || '')) || null;
+  const base = (models && models.anyflow2_bases) ? (models.anyflow2_bases[m] || null) : null;
+  return { mode: m, adapter, base };
+}
+
+function anyflow2Hint(mode) {
+  const af = anyflow2Config(mode);
+  if (!mode) return '未选择模式：启用本卡片后再选择 Ref2VA / T2VA。';
+  if (!af) return 'AnyFlow 模式无效。';
+  return `基座：${af.base?.name || '未找到'} · 适配器：${af.adapter?.name || '未找到'}（:fold） · euler / 4 步 / CFG 1 / shift 12/3`;
+}
+
+function pih3DwdConfig(mode) {
+  const m = String(mode || '').trim().toLowerCase();
+  if (!m) return null;
+  if (m !== '2step' && m !== '4step') return null;
+  const list = (models && models.pih3_dwd_adapters) || [];
+  const re = m === '2step' ? /2step/i : /4step/i;
+  const adapter = list.find(f => re.test(f.name || '') && /dwd_adapter/i.test(f.name || '')) || null;
+  const base = (models && models.pih3_dwd_bases) ? (models.pih3_dwd_bases[m] || null) : null;
+  return { mode: m, adapter, base };
+}
+
+function pih3DwdHint(mode) {
+  const dd = pih3DwdConfig(mode);
+  if (!mode) return '未选择模式：启用本卡片后再选择 4 步 / 2 步 DWD。';
+  if (!dd) return 'pi-H3 DWD 模式无效。';
+  const steps = dd.mode === '2step' ? 2 : 4;
+  return `基座：${dd.base?.name || '未找到'} · 适配器：${dd.adapter?.name || '未找到'} · piflow / ${steps} 步 / CFG 1 / shift 12/3 / spark（DWD 直接输出像素，跳过 Video VAE）`;
+}
+
+function platoConfig(mode) {
+  const id = String(mode || '').trim().toLowerCase();
+  if (!id) return null;
+  const profiles = (models && models.plato_profiles) || [];
+  const p = profiles.find(x => String(x.id || '').toLowerCase() === id)
+    || profiles.find(x => String(x.mode || '').toLowerCase() === id && String(x.quant || 'bf16').toLowerCase() === 'bf16')
+    || profiles.find(x => String(x.mode || '').toLowerCase() === id);
+  if (p) {
+    return {
+      id: String(p.id || p.mode || '').toLowerCase(),
+      mode: String(p.mode || '').toLowerCase(),
+      quant: String(p.quant || 'bf16').toLowerCase(),
+      encoder: p.encoder || null,
+      key: p.key || null,
+    };
+  }
+  const parts = id.split('_');
+  const m = parts[0];
+  if (!['2b', '4b', '8b'].includes(m)) return null;
+  const quant = parts.length > 1 ? parts.slice(1).join('_') : 'bf16';
+  const encoder = ((models && models.plato_encoders) || []).find(e =>
+    String(e.mode || '').toLowerCase() === m && String(e.quant || 'bf16').toLowerCase() === quant) || null;
+  const key = ((models && models.plato_keys) || []).find(k => String(k.name || '').toLowerCase().includes(`qwen3vl_${m}_to_h3_32b`)) || null;
+  return { id, mode: m, quant, encoder, key };
+}
+
+function platoHint(mode) {
+  if (!mode) return '未选择模式：启用本卡片后再选择 Plato 小文本编码器。';
+  const pc = platoConfig(mode);
+  if (!pc) return 'Plato Keys 模式无效。';
+  const q = String(pc.quant || 'bf16').toLowerCase();
+  const qLabel = q === 'nvfp4' ? 'NVFP4（非 Blackwell 自动 BF16 反量化）' : (q === 'w4a8' ? 'W4A8 INT4' : 'BF16');
+  return `小文本编码器：${pc.encoder?.name || '未安装'} · Plato key：${pc.key?.name || '未安装'} · 文本量化 ${qLabel}；下一普通任务自动恢复 32B 文本编码器。`;
+}
+
+function dialRackItems(g) {
+  return (Array.isArray(g.dial_rack) ? g.dial_rack : [])
+    .filter(d => d && String(d.name || '').trim());
+}
+
+function dialRackHas(g) {
+  return dialRackItems(g).length > 0;
+}
+
+function dialFileKnown(name) {
+  const n = String(name || '').trim();
+  const list = (models && models.dials) || [];
+  return list.find(f => f.name === n || String(f.name || '').replace(/\.safetensors$/i, '') === n) || null;
+}
+
+function dialRackSpec(d) {
+  const raw = d?.strength;
+  const strength = (raw === undefined || raw === null || String(raw).trim() === '')
+    ? 1 : Number(raw);
+  const value = Number.isFinite(strength) ? strength : 1;
+  return `${String(d?.name || '').trim()}:${value}${d?.hold ? ':hold' : ''}`;
+}
+
+function refAdvHas(g) {
+  const present = (v) => v !== undefined && v !== null && String(v).trim() !== '';
+  return !!(g.ref_tokens || g.ref_vlm_drop || present(g.guide_megapixels) || present(g.sheet_megapixels) || g.ref_mask?.path);
+}
+
+function fastH3Config() {
+  const list = (models && models.fasth3_models) || [];
+  return list.find(f => /fasth3_omniref_8step_pruned_int8_convrot\.safetensors$/i.test(String(f.name || '')))
+    || list.find(f => /fasth3/i.test(String(f.name || ''))) || null;
+}
+
+function fastH3Hint(on) {
+  if (!on) return '未选择模式：启用本卡片后再选择 FastH3 Omni。';
+  const fm = fastH3Config();
+  if (!fm) return 'FastH3 Omni checkpoint 未安装（需要 models/diffusion_models/fasth3_*.safetensors）';
+  return `Checkpoint：${fm.name} · 32-bin PDD · 强制 8 步 · euler / CFG 1 / shift 12/3 · 不加载项目 LoRA`;
+}
+
+function groupParamError(g, opts = {}) {
+  g = advEffectiveGroup(g);
+  if (!opts.skipPrompt && (!g.prompt || !g.prompt.trim())) return '请先写提示词';
+  const advErr = advStateError(g);
+  if (advErr) return advErr;
+  const audioRefs = (g.refs?.audio || []).filter(r => r && r.path);
+  if (g.audio_ref_drive && audioRefs.length > 1) {
+    return '「音频驱动（口播）」只能配合 1 个音频参考；多个音频参考请关闭该开关，用作多说话人音色参考';
+  }
   const s = st();
   if (s.custom_knots_enabled) {
     const ck = _parseCustomKnots(s.custom_knots);
@@ -2745,21 +3890,352 @@ function groupParamError(g) {
     const pins = pinsUsed.map(p => p.pin ?? 0);
     if (pins.length !== new Set(pins).size) return '锚定帧号不能重复（点锚定图可修改帧位）';
   }
+  if (g.keyframe_until !== undefined && g.keyframe_until !== null && String(g.keyframe_until).trim() !== '') {
+    const ku = Number(g.keyframe_until);
+    if (!Number.isFinite(ku) || ku < 0 || ku > 1) return 'keyframe-until 需要在 0–1 之间';
+  }
+  const dialRack = dialRackItems(g);
+  if (dialRack.length && g.dial && String(g.dial).trim()) {
+    return '原始 Dial 文本框与 Dial Rack 只能二选一：请清空其中一个';
+  }
+  if (dialRack.length > 8) return 'Dial Rack 最多 8 个 Dial';
+  for (const d of dialRack) {
+    if (!dialFileKnown(d.name)) {
+      return `Dial 未安装：${d.name}（请把 *.safetensors 放到 models/dials/ 后刷新模型）`;
+    }
+    const v = Number(d.strength === '' || d.strength === undefined || d.strength === null ? 1 : d.strength);
+    if (!Number.isFinite(v) || v < -10 || v > 10) return 'Dial 强度需要在 -10 到 10 之间';
+  }
+  if (g.ref_tokens && !['full', 'pcrg', 'codec'].includes(String(g.ref_tokens))) {
+    return '参考 token 剪枝只支持 full、pcrg 或 codec';
+  }
+  if (g.ref_vlm_drop && !['on', 'off'].includes(String(g.ref_vlm_drop))) {
+    return 'ref-vlm-drop 只能是 on 或 off';
+  }
+  for (const [key, label] of [['guide_megapixels', 'guide-megapixels'], ['sheet_megapixels', 'sheet-megapixels']]) {
+    const raw = g[key];
+    if (raw === undefined || raw === null || String(raw).trim() === '') continue;
+    const v = Number(raw);
+    if (!Number.isFinite(v) || v <= 0) return `${label} 需要是正数`;
+  }
+  if (g.ref_mask?.path) {
+    if (!['pcrg', 'codec'].includes(String(g.ref_tokens || ''))) {
+      return '参考保留遮罩 ref-mask 需要在本组「参考 token 剪枝」中选择 pcrg 或 codec';
+    }
+    const guideVideos = (g.refs?.video || []).filter(r => r.path && !r.prompt_only);
+    if (!guideVideos.length) return 'ref-mask / pcrg|codec 需要至少一个非 :prompt 的视频参考';
+    if (guideVideos.length > 1) return 'ref-mask 不支持多个视频参考（Tela 预检会拒绝）';
+    if (g.win_enabled) return 'ref-mask / pcrg|codec 不支持长视频窗口化，请关闭窗口化或改用 ref-tokens full';
+  }
+  const effRT = String(g.ref_tokens || s.ref_tokens || '').trim().toLowerCase();
+  if (g.win_enabled && (effRT === 'pcrg' || effRT === 'codec' || effRT.startsWith('pcrg:') || effRT.startsWith('codec:'))) {
+    return '长视频窗口化不支持 ref-tokens pcrg/codec，请关闭窗口化或改用 full';
+  }
+  if (effRT === 'codec' || effRT.startsWith('codec:')) {
+    if (!((models && models.codecopsd_loras) || []).length) {
+      return 'CodecOPSD LoRA 未安装：请把 codecopsd_minimax_h3_ref2va.safetensors 放到 models/loras/ 后刷新';
+    }
+    if (g.control_enabled) return 'ControlNet 不支持 CodecOPSD codec（:ref LoRA），请关闭 ControlNet 或改用 full';
+    if (g.anyflow_mode) return 'CodecOPSD 暂不能与 AnyFlow 2.0 同时使用';
+    if (g.pih3_dwd) return 'CodecOPSD 暂不能与 pi-H3 1.5 DWD 同时使用';
+    if (g.fasth3_omni) return 'CodecOPSD 暂不能与 FastH3 Omni 同时使用';
+    if (g.remake_enabled) return 'CodecOPSD 暂不能与 Viggle Remake 同时使用';
+  }
+  if (g.step_cache && !['off', 'reuse', 'tea', 'taylor', 'reuse+tea', 'reuse+taylor', 'liteca'].includes(String(g.step_cache))) {
+    return 'step-cache 取值无效';
+  }
+  const cacheNums = [
+    ['step_cache_thresh', 'step-cache-thresh', (v) => Number.isFinite(v) && v > 0, '需要正有限数'],
+    ['step_cache_alpha', 'step-cache-alpha', (v) => Number.isFinite(v) && v >= -1 && v <= 2, '需要在 -1 到 2 之间'],
+    ['reuse_blocks', 'reuse-blocks', (v) => Number.isInteger(v) && v >= 0, '需要是 ≥0 的整数'],
+    ['reuse_anchor', 'reuse-anchor', (v) => Number.isInteger(v) && v >= 0, '需要是 ≥0 的整数'],
+  ];
+  for (const [key, label, ok, msg] of cacheNums) {
+    const raw = g[key];
+    if (raw === undefined || raw === null || String(raw).trim() === '') continue;
+    const v = Number(raw);
+    if (!ok(v)) return `${label} ${msg}`;
+  }
+  for (const [key, label] of [['reuse', 'reuse'], ['swiglu_quant', 'swiglu-quant'], ['spark_reblock_reuse', 'spark-reblock-reuse']]) {
+    if (g[key] && !['on', 'off'].includes(String(g[key]))) return `${label} 只能是 on 或 off`;
+  }
+  if (g.reuse_schedule && !['adaptive', 'flat'].includes(String(g.reuse_schedule))) return 'reuse-schedule 只能是 adaptive 或 flat';
+  if (g.ref_cache) {
+    const rc = String(g.ref_cache).trim().toLowerCase();
+    if (!/^(off|auto|dna|dna:[1-9]\d*)$/.test(rc)) return 'ref-cache 需要是 off / auto / dna / dna:N（N 为正整数）';
+  }
+  if (g.spectral) {
+    const sp = String(g.spectral).trim().toLowerCase();
+    if (!/^(off|on|speed)(?::.*)?$/.test(sp)) return 'spectral 需要以 off/on/speed 开头，可带 :delta[:min_scale] 或 :schedule';
+  }
+  for (const kind of ['image', 'video']) {
+    for (const r of (g.refs?.[kind] || [])) {
+      if (!r.path) continue;
+      const sw = String(r.scope_windows || '').trim();
+      if (sw && !/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/.test(sw)) {
+        return `参考素材作用窗口格式无效（${sw}）：请填 0-2 或 0,2，或留空`;
+      }
+      if (r.prompt_only && r.pin !== undefined && r.pin !== null) {
+        return '仅提示词（:prompt）参考不能同时作为中间帧锚定（pins）';
+      }
+    }
+  }
+  const promptOnlyUsed = [...(g.refs?.image || []), ...(g.refs?.video || [])].some(r => r.path && r.prompt_only);
+  if (g.anyflow_mode) {
+    const af = anyflow2Config(g.anyflow_mode);
+    if (g.pih3_dwd) return 'AnyFlow 2.0 与 pi-H3 1.5 DWD 只能二选一，请关闭其中一个';
+    if (!af) return 'AnyFlow 2.0 模式无效';
+    if (!af.adapter?.path) return 'AnyFlow 2.0 适配器未安装（需要 models/loras/AnyFlow2/anyflow2_h3_*.safetensors）';
+    if (!af.base?.path) return 'AnyFlow 2.0 基座模型未找到（需要 H3 Ref2VA / FL2VA INT8）';
+    if (g.remake_enabled) return 'AnyFlow 2.0 不能与 Viggle Remake 同时使用';
+    if (g.control_enabled) return 'AnyFlow 2.0 暂不支持 ControlNet';
+    if (g.win_enabled) return 'AnyFlow 2.0 暂不支持长视频窗口化';
+    if (g.edit_canvas?.path || g.edit_mask?.path || g.edit_facefix) return 'AnyFlow 2.0 暂不支持局部重绘 / FaceFix';
+    if (g.extend_video?.path || g.seamless) return 'AnyFlow 2.0 暂不支持 Extend / 无缝接力';
+    if (g.dub_video?.path) return 'AnyFlow 2.0 暂不支持 Dub';
+    if ((g.lu_mode && g.lu_mode !== 'off') || g.lu_adapter || g.lu_canvas?.path) return 'AnyFlow 2.0 不能与潜空间放大 / TaoMate 同时使用';
+    if (g.guidance || g.slg || g.dial || dialRackHas(g)) return 'AnyFlow 2.0 暂不支持 Guidance / SLG / Dial';
+    if ((g.pins || []).some(p => p.path)) return 'AnyFlow 2.0 暂不支持中间帧锚定（pins）';
+    if (g.first_frame?.path || g.last_frame?.path) return 'AnyFlow 2.0 首版不支持首帧 / 尾帧';
+    if (Number(g.prefix_noise_aug) > 0) return 'AnyFlow 2.0 暂不支持 prefix-noise-aug';
+    if (g.audio_custom?.path) return 'AnyFlow 2.0 暂不支持外部音轨；可用音频模式或参考音频';
+    if (g.anyflow_mode === 't2va' &&
+        ((g.refs?.image || []).some(r => r.path) || (g.refs?.video || []).some(r => r.path) || g.refmod_name)) {
+      return 'AnyFlow T2VA 是文生视频模式，请移除图片/视频参考或改用 Ref2VA';
+    }
+    if (g.anyflow_mode === 'ref2va' &&
+        !((g.refs?.image || []).some(r => r.path) || (g.refs?.video || []).some(r => r.path) || g.refmod_name)) {
+      return 'AnyFlow Ref2VA 模式至少需要 1 张图片/视频参考或 RefMod；纯文字请改用 T2VA 模式';
+    }
+  }
+  if (g.pih3_dwd) {
+    const dd = pih3DwdConfig(g.pih3_dwd);
+    if (!dd) return 'pi-H3 DWD 模式无效';
+    if (!dd.adapter?.path) return `pi-H3 ${g.pih3_dwd === '2step' ? '2' : '4'} 步 DWD 适配器未安装（需要 models/loras/pi-H3/pi_h3_1_5_*step_dwd_adapter_int8_convrot.safetensors）`;
+    if (!dd.base?.path) return 'pi-H3 DWD 基座模型未找到（需要 H3 FL2VA INT8）';
+    if ((Number(g.frames) || 73) < 5) return 'pi-H3 DWD 需要视频输出（帧数 ≥ 5）';
+    if (g.anyflow_mode) return 'pi-H3 1.5 DWD 与 AnyFlow 2.0 只能二选一，请关闭其中一个';
+    if (g.remake_enabled) return 'pi-H3 DWD 不能与 Viggle Remake 同时使用';
+    if (g.control_enabled) return 'pi-H3 DWD 暂不支持 ControlNet';
+    if (g.win_enabled) return 'pi-H3 DWD 暂不支持长视频窗口化';
+    if (g.edit_canvas?.path || g.edit_mask?.path || g.edit_facefix) return 'pi-H3 DWD 暂不支持局部重绘 / FaceFix';
+    if (g.extend_video?.path || g.seamless) return 'pi-H3 DWD 暂不支持 Extend / 无缝接力';
+    if (g.dub_video?.path) return 'pi-H3 DWD 暂不支持 Dub';
+    if ((g.lu_mode && g.lu_mode !== 'off') || g.lu_adapter || g.lu_canvas?.path) return 'pi-H3 DWD 不能与潜空间放大 / TaoMate 同时使用';
+    if (g.guidance || g.slg || g.dial || dialRackHas(g)) return 'pi-H3 DWD 暂不支持 Guidance / SLG / Dial';
+    if ((g.pins || []).some(p => p.path)) return 'pi-H3 DWD 暂不支持中间帧锚定（pins）';
+    if (Number(g.prefix_noise_aug) > 0) return 'pi-H3 DWD 暂不支持 prefix-noise-aug';
+    if (g.audio_custom?.path) return 'pi-H3 DWD 暂不支持外部音轨';
+    if ((g.refs?.image || []).some(r => r.path) || (g.refs?.video || []).some(r => r.path)) {
+      return 'pi-H3 DWD 首版仅支持纯文字 / 首帧 / 尾帧；请移除图片或视频参考（官方 pi-H3 1.5 适配器未声明参考图条件）';
+    }
+    if ((g.refs?.audio || []).some(r => r.path)) return 'pi-H3 DWD 暂不支持音频参考；请移除或改用音频模式';
+    if (g.refmod_name) return 'pi-H3 DWD 暂不支持 RefMod；请移除 RefMod';
+    if (['forced'].includes(String(g.audio_mode || 'auto'))) return 'pi-H3 DWD 不支持 forced 音频模式；请用自动/生成或无音频';
+  }
+  if (g.plato_mode) {
+    const pc = platoConfig(g.plato_mode);
+    if (!pc) return 'Plato Keys 模式无效';
+    const q = String(pc.quant || 'bf16').toLowerCase();
+    const qLabel = q === 'bf16' ? '' : ` ${q.toUpperCase()}`;
+    if (!pc.encoder?.path) {
+      return `Plato ${pc.mode.toUpperCase()}${qLabel} 小文本编码器未安装（请在 models/text_encoders 放置对应的${q === 'bf16' ? ' Qwen3-VL HF 目录' : '量化 .safetensors 文件'}）`;
+    }
+    if (!pc.key?.path) return `Plato ${pc.mode.toUpperCase()} 投影 key 未安装（需要 qwen3vl_${pc.mode}_to_h3_32b_ridge.safetensors）`;
+    if (g.anyflow_mode) return 'Plato Keys 与 AnyFlow 2.0 暂不能同时使用，请关闭其中一个';
+    if (g.pih3_dwd) return 'Plato Keys 与 pi-H3 1.5 DWD 暂不能同时使用，请关闭其中一个';
+    if (g.remake_enabled) return 'Plato Keys 暂不能与 Viggle Remake 同时使用';
+  }
+  if (g.fasth3_omni) {
+    const fm = fastH3Config();
+    if (!fm?.path) return 'FastH3 Omni checkpoint 未安装（需要 models/diffusion_models/fasth3_omniref_8step_pruned_int8_convrot.safetensors）';
+    if (g.anyflow_mode || g.pih3_dwd || g.plato_mode || g.remake_enabled) {
+      return 'FastH3 Omni 不能与 AnyFlow 2.0 / pi-H3 DWD / Plato Keys / Viggle Remake 同时使用';
+    }
+    if ((Number(g.frames) || 73) < 5) return 'FastH3 Omni 需要视频输出（帧数 ≥ 5）';
+    if (g.first_frame?.path || g.last_frame?.path) return 'FastH3 Omni 首版不支持首帧 / 尾帧；请改用图片/视频参考';
+    if (g.control_enabled) return 'FastH3 Omni 暂不支持 ControlNet';
+    if (g.win_enabled) return 'FastH3 Omni 暂不支持长视频窗口化';
+    if (g.edit_canvas?.path || g.edit_mask?.path || g.edit_facefix) return 'FastH3 Omni 暂不支持局部重绘 / FaceFix';
+    if (g.extend_video?.path || g.seamless) return 'FastH3 Omni 暂不支持 Extend / 无缝接力';
+    if (g.dub_video?.path) return 'FastH3 Omni 暂不支持 Dub';
+    if ((g.lu_mode && g.lu_mode !== 'off') || g.lu_adapter || g.lu_canvas?.path) return 'FastH3 Omni 不能与潜空间放大 / TaoMate 同时使用';
+    if (g.guidance || g.slg || g.dial || dialRackHas(g)) return 'FastH3 Omni 暂不支持 Guidance / SLG / Dials';
+    if ((g.pins || []).some(p => p.path)) return 'FastH3 Omni 暂不支持中间帧锚定（pins）';
+    if (Number(g.prefix_noise_aug) > 0) return 'FastH3 Omni 暂不支持 prefix-noise-aug';
+    if (g.audio_custom?.path) return 'FastH3 Omni 暂不支持外部音轨（audio_custom）；可用音频模式或音频参考';
+    if (String(g.audio_mode || 'auto') === 'forced' || advAudioValue(g) === 'forced') {
+      return 'FastH3 Omni 不支持 forced 音频模式；请关闭「音频驱动（口播）」或改用自动/生成/无音频';
+    }
+  }
+  if (g.remake_enabled) {
+    if (!g.remake_model) return 'Viggle Remake 需要选择 Remake 专用模型（swap/edit INT4 或 INT8）';
+    const rv = (g.refs?.video || []).filter(r => r.path);
+    if (rv.length !== 1) return `Viggle Remake 需要恰好 1 个视频参考作为 guide 视频（当前 ${rv.length} 个）`;
+    if (rv[0].include_audio === false) return 'Viggle Remake 需要 guide 视频保留音轨：请在视频参考设置里勾选「是否参考视频音频」';
+    const hasVisual = (g.refs?.image || []).some(r => r.path) || !!g.refmod_name;
+    if (!hasVisual) return 'Viggle Remake 至少需要 1 张图片参考或一个已烘焙的视觉 RefMod（角色/服装参考表）';
+    if (promptOnlyUsed) return 'Viggle Remake 需要每个参考素材提供 VAE latent，不能用 :prompt 仅提示词参考';
+    if ((g.refs?.audio || []).length) return 'Viggle Remake 固定使用 guide 视频自带的音轨（audio=forced），请移除音频参考';
+    if ((g.frames || 73) < 5) return 'Viggle Remake 需要视频输出（帧数 ≥ 5）';
+    if (g.edit_facefix || g.edit_canvas?.path || g.edit_mask?.path) return 'Viggle Remake 不能与局部重绘/FaceFix 同时使用；视频编辑请选 Remake Edit 模型并用中间帧锚定（pins）';
+    if (g.win_enabled) return 'Viggle Remake 不能与长视频窗口化同时使用';
+    if (g.extend_video?.path || g.seamless) return 'Viggle Remake 不能与 Extend 续写/无缝接力同时使用';
+    if (g.control_enabled) return 'Viggle Remake 不能与 ControlNet 同时使用';
+    if (g.guidance || g.slg || g.dial || dialRackHas(g)) return 'Viggle Remake 不能与 Guidance / SLG / Dial 同时使用';
+    if (g.dub_video?.path) return 'Viggle Remake 不能与仅配音 Dub 同时使用';
+    if (g.audio_custom?.path || String(g.audio_mode || 'auto') !== 'auto') return 'Viggle Remake 固定使用 guide 视频音轨（audio=forced），请把音频模式设为“自动”并清空外部音轨';
+    if (Number(g.prefix_noise_aug) > 0) return 'Viggle Remake 不能与 prefix-noise-aug 同时使用';
+  }
+  const luMode = String(g.lu_mode || 'off');
+  if (luMode !== 'off' || g.lu_canvas?.path || g.lu_adapter) {
+    if (luMode === 'off') return 'Latent Upscaler 为关闭状态：请把模式选为「放大 + 精修」，或清空 TaoMate adapter / 参考超分源视频';
+    if (!['refine', 'split', 'upscale_only', 'same_size'].includes(luMode)) return 'Latent Upscaler 模式无效，请重新选择';
+    if (luMode !== 'same_size' && !g.lu_model) return 'Latent Upscaler 需要选择放大器模型（把模型放到 models/latent_upscale_models/ 后刷新）';
+    if (g.remake_enabled) return 'Latent Upscaler 不能与 Viggle Remake 同时使用';
+    if (g.dub_video?.path) return 'Latent Upscaler 不能与仅配音 Dub 同时使用';
+    if (g.edit_canvas?.path || g.edit_mask?.path) return 'Latent Upscaler 暂不与局部重绘的画布/遮罩同时使用';
+    if (g.edit_facefix) return 'Latent Upscaler 不能与 FaceFix 同时使用';
+    if (g.extend_video?.path || g.seamless) return 'Latent Upscaler 暂不与 Extend 续写/无缝接力同时使用';
+    if (g.control_enabled && luMode !== 'upscale_only') return 'Latent Upscaler 的 split/refine/same_size 模式不能与 ControlNet 同时使用；可改用“只放大 latent”模式';
+    if (luMode === 'split' && g.win_enabled) return 'Latent split 两阶段模式不能与长视频窗口化同时使用';
+    const luModelName = String(g.lu_model || '').split(/[\\/]/).pop();
+    const taoUps = (models && models.taomate_upsamplers) || [];
+    const looksTaoUp = taoUps.some(f => f.name === luModelName) ||
+      /(^|[^a-z])(upsampler|taomate|refvsr)([^a-z]|$)/i.test(luModelName);
+    const taoRequested = looksTaoUp || !!g.lu_adapter || !!g.lu_canvas?.path;
+    if (taoRequested) {
+      if (luMode !== 'refine') return 'TaoMate-RefVSR / 参考超分需要把 Latent Upscaler 模式设为「放大 + 精修」';
+      if (!looksTaoUp) return 'TaoMate-RefVSR 需要把放大器模型选为 upsampler.safetensors（或点「应用 TaoMate-RefVSR 推荐参数」）';
+      if (!g.lu_adapter) return 'TaoMate-RefVSR 需要选择 adapter LoRA（或点「应用 TaoMate-RefVSR 推荐参数」）';
+      if (g.lu_steps !== undefined && g.lu_steps !== null && String(g.lu_steps).trim() !== '') {
+        const stp = Number(g.lu_steps);
+        if (stp !== 1 && stp !== 2) return 'TaoMate-RefVSR 的阶段 2 步数只能是 1 或 2';
+      }
+    }
+    if (luMode === 'refine' || luMode === 'same_size') {
+      const d = Number(g.lu_denoise);
+      if (!(d > 0 && d <= 1)) return 'Latent 精修需要填写 denoise（0 < denoise ≤ 1）' + (luMode === 'same_size' ? '；同尺寸精修必填' : '');
+    }
+    if (luMode === 'split') {
+      const m = /^\s*(\d+)\s*\+\s*(\d+)\s*$/.exec(String(g.lu_split || ''));
+      if (!m) return 'Latent split 需要填写 S1+S2，例如 6+2';
+      const total = Number(m[1]) + Number(m[2]);
+      let current = 0;
+      if (s.custom_knots_enabled) {
+        const ck = _parseCustomKnots(s.custom_knots);
+        if (ck.ok) current = ck.steps;
+      } else {
+        const kn = computeKnots(s.scheduler_preset, s.steps || 6, s.scheduler || '12/3');
+        current = kn ? kn.split(',').length - 1 : (parseInt(s.steps, 10) || 0);
+      }
+      if (current !== total) return `Latent split 需要本组总步数 = S1+S2 = ${total}（当前 ${current} 步）；请把项目采样步数改为 ${total}，或改用精修/只放大模式`;
+    }
+    if (g.lu_size !== undefined && g.lu_size !== null && String(g.lu_size).trim() !== '') {
+      if (luMode === 'same_size') return '同尺寸精修（same_size）不需要目标尺寸，请清空 size';
+      const m = /^\s*(\d+)\s*[xX]\s*(\d+)\s*$/.exec(String(g.lu_size));
+      if (!m) return 'Latent 目标尺寸格式应为 WxH，例如 960x544';
+      const w = Number(m[1]), h = Number(m[2]);
+      if (w <= 0 || h <= 0 || w % 32 !== 0 || h % 32 !== 0) return 'Latent 目标尺寸的宽高必须都是 32 的倍数';
+    }
+    if (g.lu_scale !== undefined && g.lu_scale !== null && String(g.lu_scale).trim() !== '') {
+      if (luMode === 'same_size') return '同尺寸精修（same_size）不需要放大倍率，请清空 scale';
+      const sc = Number(g.lu_scale);
+      if (!Number.isFinite(sc) || sc <= 0) return 'Latent 放大倍率需要为正数';
+      if (g.lu_size !== undefined && g.lu_size !== null && String(g.lu_size).trim() !== '') return 'Latent 目标尺寸 size 与放大倍率 scale 只能填一个';
+    }
+    if (g.lu_steps !== undefined && g.lu_steps !== null && String(g.lu_steps).trim() !== '') {
+      if (luMode === 'split') return 'Latent split 模式用 S1+S2，不能另填阶段 2 步数（请清空 steps）';
+      if (luMode === 'upscale_only') return '只放大 latent 模式没有阶段 2 采样，请清空 steps';
+      const stp = Number(g.lu_steps);
+      if (!Number.isInteger(stp) || stp < 1 || stp > 1000) return 'Latent 阶段 2 步数需要是 1–1000 的整数';
+    }
+    if (String(g.lu_sampler || '').trim() && luMode === 'upscale_only') return '只放大 latent 模式没有阶段 2 采样器，请清空 sampler';
+    if (g.lu_spark_warmup !== undefined && g.lu_spark_warmup !== null && String(g.lu_spark_warmup).trim() !== '') {
+      const wm = Number(g.lu_spark_warmup);
+      if (!(wm >= 0 && wm <= 1)) return '阶段 2 Spark warmup 需要在 0–1 之间';
+      if (luMode === 'upscale_only') return '只放大 latent 模式没有阶段 2，请清空 Spark warmup';
+    }
+  }
+  if (g.seamless && g.extend_video?.path) return '“无缝衔接”与自定义 Extend 续写只能二选一，请关闭其中一个';
+  const cnOn = !!g.control_enabled;
+  if (cnOn) {
+    if (!g.control_model) return 'ControlNet 需要选择模型';
+    if (!g.control_guide?.path) return 'ControlNet 需要上传控制引导图/视频';
+    if (g.win_enabled) return 'ControlNet 不能与长视频窗口化同时使用，请关闭窗口化';
+    if (g.edit_canvas?.path || g.edit_facefix) return 'ControlNet 不能与局部重绘/FaceFix 同时使用';
+    if (String(s.step_cache || '').trim()) return 'ControlNet 需要先把 step-cache 设为空/off';
+    if (String(s.ref_cache || '').trim()) return 'ControlNet 需要先把 ref-cache 设为空/off';
+    if (String(s.spectral || '').trim() && s.spectral !== 'off') return 'ControlNet 需要先把 Spectral 设为空/off';
+    if (g.step_cache && g.step_cache !== 'off') return 'ControlNet 不能与本组 step-cache 细项同时使用，请把本组 step-cache 设为空/off';
+    if (g.reuse === 'on') return 'ControlNet 不支持块级 KV 复用（reuse），请把本组 reuse 设为空/off';
+    if (g.ref_cache && g.ref_cache !== 'off') return 'ControlNet 不能与本组 ref-cache 同时使用，请把本组 ref-cache 设为空/off';
+    if (g.spectral && g.spectral !== 'off') return 'ControlNet 不支持 Spectral，请把本组 spectral 设为空/off';
+    const cnRT = String(g.ref_tokens || s.ref_tokens || '').trim();
+    if (/^pcrg/i.test(cnRT)) return 'ControlNet 不支持 ref-tokens pcrg，请改为空或 full';
+    if (/^codec/i.test(cnRT)) return 'ControlNet 不支持 CodecOPSD codec（:ref LoRA），请改为空或 full';
+  }
+  if (g.edit_facefix && (!g.edit_canvas?.path || !g.edit_mask?.path)) return 'FaceFix 需要同时提供画布和遮罩';
+  if (g.edit_mask?.path && !g.edit_canvas?.path) return '局部重绘遮罩需要先提供画布';
+  if (g.win_enabled && !(Number(g.win_frames) > 0)) return '窗口化需要填写 window-frames（>0）';
+  if (g.prefix_noise_aug !== null && g.prefix_noise_aug !== undefined && g.prefix_noise_aug !== '' &&
+      (!Number.isFinite(Number(g.prefix_noise_aug)) || Number(g.prefix_noise_aug) < 0 || Number(g.prefix_noise_aug) > 0.5)) {
+    return 'prefix-noise-aug 需要在 0–0.5 之间';
+  }
+  if (g.spark_warmup !== null && g.spark_warmup !== undefined && g.spark_warmup !== '' &&
+      (!Number.isFinite(Number(g.spark_warmup)) || Number(g.spark_warmup) < 0 || Number(g.spark_warmup) > 1)) {
+    return 'Spark warmup 需要在 0–1 之间';
+  }
+  if (g.spark_min_rows !== null && g.spark_min_rows !== undefined && g.spark_min_rows !== '') {
+    const rows = Number(g.spark_min_rows);
+    if (!Number.isInteger(rows) || rows < 0) return 'Spark min rows 需要是非负整数（0 关闭阈值）';
+  }
+  const pd = engineDefaults || {};
+  const vErr = videoEncodeError(g.video_codec || pd.video_codec || 'libx264',
+    g.video_preset || pd.video_preset || '');
+  if (vErr) return vErr;
+  if ((g.guidance || g.slg || g.dial || dialRackHas(g)) && (g.win_enabled || cnOn || g.edit_canvas?.path || g.edit_facefix)) {
+    return 'Guidance / SLG / Dial 与窗口化、ControlNet、局部重绘/FaceFix 不能同时使用';
+  }
+  if (g.dub_video?.path && String(g.audio_mode || '') === 'none') {
+    return '仅配音 Dub 不能与音频模式 none 同时使用：请把音频模式设为“自动”';
+  }
+  if (g.edit_facefix && (g.first_frame?.path || g.last_frame?.path || (g.pins || []).some(p => p.path))) {
+    return 'FaceFix 不能与首帧/尾帧或中间帧锚定同时使用';
+  }
+  if (g.win_enabled) {
+    if (Number(s.cfg) > 1) return '窗口化需要 CFG=1.0 或更低（请回到模型设置把 CFG 改为 1）';
+    if (Number(g.keyframe_until) > 0) return '窗口化不能与 keyframe-until > 0 同时使用';
+    const blend = String(g.win_blend || 'auto').split(':')[0].toLowerCase();
+    const sampler = String(s.sampler || '').toLowerCase();
+    if (blend === 'average' || blend === 'warmup') {
+      if (['res_multistep', 'er_sde', 'dpmpp_2m', 'dpmpp_2m_sde', 'dpmpp_3m_sde'].includes(sampler)) {
+        return '窗口化 blend=average/warmup 需要 0-history 采样器（lcm/euler/piflow/res_2s/euler_ancestral），请改采样器或改用 pin';
+      }
+    }
+  }
+  if (Number(g.prefix_noise_aug) > 0 && (g.dub_video?.path || g.edit_canvas?.path || g.edit_facefix)) {
+    return 'prefix-noise-aug 不能与 Dub、局部重绘画布/遮罩或 FaceFix 同时使用';
+  }
   return null;
 }
 
 // 组 → 引擎任务参数快照（不含无缝绑定；无缝在提交/链式运行时按上一组视频绑定）
 function buildGroupParams(g) {
-  normalizeGroupDimension(g);
-  syncPromptEditor(g);
+  const rawG = g;
+  normalizeGroupDimension(rawG);
+  syncPromptEditor(rawG);
+  g = advEffectiveGroup(rawG);
   const refs = [];
-  (g.refs?.image || []).forEach(r => refs.push({ path: r.prep_path || r.path, size_mod: r.mp || undefined }));
-  (g.refs?.video || []).forEach(r => refs.push({ path: r.prep_path || r.path, size_mod: r.mp || undefined }));
-  (g.refs?.audio || []).forEach(r => refs.push({ path: r.prep_path || r.path }));
+  (g.refs?.image || []).forEach(r => refs.push({ kind: 'image', path: r.prep_path || r.path, size_mod: r.mp || undefined,
+    scope_windows: r.scope_windows || undefined, prompt_only: !!r.prompt_only }));
+  (g.refs?.video || []).forEach(r => refs.push({ kind: 'video', path: r.prep_path || r.path, size_mod: r.mp || undefined,
+    scope_windows: r.scope_windows || undefined, prompt_only: !!r.prompt_only }));
+  (g.refs?.audio || []).forEach(r => refs.push({ kind: 'audio', path: r.prep_path || r.path }));
   // 中间帧锚定（AddGuide pins）：锚定图带 pin 帧号，随 refs 一起提交
-  (g.pins || []).forEach(p => { if (p.path) refs.push({ path: p.path, pin: p.pin ?? 0 }); });
+  (g.pins || []).forEach(p => { if (p.path) refs.push({ kind: 'image', path: p.path, pin: p.pin ?? 0 }); });
   const s = st();
-  const gidx = (s.gen_groups || []).indexOf(g);
+  const gidx = (s.gen_groups || []).indexOf(rawG);
   const previewEst = groupPreviewEstimate(g, gidx);
   const previewHeavy = !!previewEst?.heavy;
   const cfgNum = Number(s.cfg);
@@ -2773,13 +4249,98 @@ function buildGroupParams(g) {
   const params = {
     prompt: g.prompt, prompt_neg: s.prompt_neg || '',
     frames: g.frames || 73, size: g.size || '480x832', seed: g.seed ?? -1,
-    audio: (g.refs?.audio?.length) ? undefined : 'generate',
     sampler: s.sampler || 'lcm', steps: s.steps || 4, shift: s.scheduler || '12/3', cfg,
     project_id: pid, group_id: g.id,
     preview: previewMode,
     preview_force: !!g.preview_force,
     checkpoint_path: s.checkpoint_path || undefined,
   };
+  if (g.ref_tokens) params.ref_tokens = String(g.ref_tokens).trim();
+  if (g.ref_vlm_drop) params.ref_vlm_drop = String(g.ref_vlm_drop).trim();
+  for (const key of ['guide_megapixels', 'sheet_megapixels']) {
+    const raw = g[key];
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+      params[key] = Number(raw);
+    }
+  }
+  if (g.ref_mask?.path) params.ref_mask = g.ref_mask.path;
+  for (const key of ['step_cache', 'step_cache_thresh', 'step_cache_alpha', 'reuse', 'reuse_blocks',
+    'reuse_anchor', 'reuse_schedule', 'ref_cache', 'swiglu_quant', 'spark_reblock_reuse', 'spectral']) {
+    const raw = g[key];
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') params[key] = raw;
+  }
+  for (const key of ['spark_warmup', 'spark_min_rows']) {
+    const raw = g[key];
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') params[key] = Number(raw);
+  }
+  for (const key of ['video_codec', 'video_preset']) {
+    const raw = g[key];
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') params[key] = String(raw).trim();
+  }
+  params.audio = advAudioValue(g);
+  params.audio_ref_drive = !!g.audio_ref_drive;
+  if (g.first_frame?.path) params.first_frame = g.first_frame.path;
+  if (g.last_frame?.path) params.last_frame = g.last_frame.path;
+  if (Number.isFinite(Number(g.keyframe_until)) && Number(g.keyframe_until) > 0) {
+    params.keyframe_until = Number(g.keyframe_until);
+  }
+  if (!g.seamless && g.extend_video?.path) {
+    let ext = g.extend_video.path;
+    const ef = parseInt(g.extend_frames, 10);
+    if (Number.isFinite(ef) && ef > 0) ext += ':' + ef;
+    const ea = parseInt(g.extend_at, 10);
+    if (Number.isFinite(ea) && ea >= 0) ext += ':at=' + ea;
+    if (g.extend_tail) ext += ':tail';
+    if (g.extend_no_audio) ext += ':no-audio';
+    if (g.extend_soft) ext += ':soft';
+    params.extend = ext;
+  }
+  if (g.control_enabled && g.control_model && g.control_guide?.path) {
+    const cs = Number.isFinite(Number(g.control_strength)) ? Number(g.control_strength) : 1;
+    const c0 = Number.isFinite(Number(g.control_start)) ? Number(g.control_start) : 0;
+    const c1 = Number.isFinite(Number(g.control_end)) ? Number(g.control_end) : 1;
+    params.controlnet = `${g.control_model}:${cs}:${c0}:${c1}`;
+    params.control = g.control_guide.path;
+  }
+  if (g.refmod_name) {
+    const rs = Number.isFinite(Number(g.refmod_strength)) ? Number(g.refmod_strength) : 1;
+    const rc = Math.max(1, Math.min(10, parseInt(g.refmod_copies, 10) || 1));
+    params.refmod = `${g.refmod_name}:${rs}:${rc}`;
+  }
+  if (g.dub_video?.path) params.dub = g.dub_video.path;
+  if (g.edit_canvas?.path) {
+    params.canvas = g.edit_canvas.path;
+    if (g.edit_mask?.path) {
+      let mask = g.edit_mask.path;
+      if (g.edit_mask_invert) mask += ':invert';
+      const grow = parseInt(g.edit_mask_grow, 10);
+      const feather = parseInt(g.edit_mask_feather, 10);
+      if (Number.isFinite(grow) && grow > 0) mask += ':grow=' + Math.min(256, grow);
+      if (Number.isFinite(feather) && feather > 0) mask += ':feather=' + Math.min(256, feather);
+      params.mask = mask;
+    }
+    const dn = Number(g.edit_denoise);
+    params.denoise = Number.isFinite(dn) ? Math.max(0, Math.min(1, dn)) : 1;
+    if (g.edit_facefix) params.facefix = '1';
+    params.diff_diffusion = g.edit_diff || 'auto';
+  }
+  if (g.win_enabled && Number(g.win_frames) > 0) {
+    params.windowing = {
+      frames: Math.max(1, parseInt(g.win_frames, 10) || 90),
+      overlap: Math.max(0, parseInt(g.win_overlap, 10) || 0),
+      blend: g.win_blend || 'auto',
+      rope: g.win_rope || 'local',
+    };
+  }
+  if (g.prefix_noise_aug !== null && g.prefix_noise_aug !== undefined &&
+      g.prefix_noise_aug !== '' && Number.isFinite(Number(g.prefix_noise_aug)) && Number(g.prefix_noise_aug) > 0) {
+    params.prefix_noise_aug = Number(g.prefix_noise_aug);
+  }
+  if (g.guidance && String(g.guidance).trim()) params.guidance = String(g.guidance).trim();
+  if (g.slg && String(g.slg).trim()) params.slg = String(g.slg).trim();
+  if (g.dial && String(g.dial).trim()) params.dial = String(g.dial).trim();
+  const rackSpecs = dialRackItems(g).map(dialRackSpec);
+  if (rackSpecs.length) params.dials = rackSpecs;
   // 无缝来源只在生成时由后端解析并裁出尾锚：上传视频优先；未上传则取上一组
   // 最近完成的视频。前端不再把完整视频直接塞进 extend。
   if (gidx > 0 && g.seamless) {
@@ -2818,6 +4379,156 @@ function buildGroupParams(g) {
     other_loras: s.other_loras || [],
     seed_mode: seedModeOf(g),
   };
+  if (g.remake_enabled) {
+    const rmkName = String(g.remake_model || '').split(/[\\/]/).pop();
+    const isEdit = /(^|[^a-z])edit([^a-z]|$)/i.test(rmkName);
+    params.remake = 'on';
+    // Not sent to Tela's HTTP API (build_render_payload ignores unknown keys);
+    // the Ccc job runner uses these to relaunch the engine with the Remake
+    // checkpoint, quantization, and no LoRAs for this group only.
+    params.remake_checkpoint = g.remake_model;
+    params.remake_quant = /int4/i.test(rmkName) ? 'w4a8' : 'int8';
+    params.sampler = 'euler';
+    params.cfg = 1;
+    params.knots = isEdit
+      ? '1.0,0.983607,0.96,0.923077,0.857143,0.705882,0.0'
+      : '1.0,0.990476,0.965243,0.923077,0.8,0.631579,0.0';
+    params.steps = params.knots.split(',').length - 1;
+    params.audio = 'forced';
+    delete params.shift; // the viggle-remake preset leaves shift at the engine default
+    params.keyframe_until = (g.keyframe_until !== undefined && g.keyframe_until !== null &&
+      String(g.keyframe_until).trim() !== '') ? Number(g.keyframe_until) : 0.9;
+    params.spark = 'on';
+    params.generation_meta = {
+      ...(params.generation_meta || {}),
+      cfg: 1,
+      scheduler: 'euler',
+      scheduler_preset: 'viggle-remake',
+      custom_knots: false,
+      accel_lora: null,
+      other_loras: [],
+      remake: true,
+      remake_model: rmkName,
+      remake_quant: params.remake_quant,
+    };
+  }
+  const luMode = String(g.lu_mode || 'off');
+  if (luMode !== 'off') {
+    const isSame = luMode === 'same_size';
+    const base = isSame ? 'none' : String(g.lu_model || '').split(/[\\/]/).pop();
+    const parts = [];
+    if (luMode === 'split') {
+      const m = /^\s*(\d+)\s*\+\s*(\d+)\s*$/.exec(String(g.lu_split || ''));
+      if (m) parts.push(`${Number(m[1])}+${Number(m[2])}`);
+    } else if (luMode === 'refine' || isSame) {
+      const d = Number(g.lu_denoise);
+      if (Number.isFinite(d) && d > 0) parts.push(`denoise=${d}`);
+      if (g.lu_steps !== undefined && g.lu_steps !== null && String(g.lu_steps).trim() !== '') {
+        parts.push(`steps=${parseInt(g.lu_steps, 10)}`);
+      }
+    }
+    if (!isSame) {
+      if (g.lu_size !== undefined && g.lu_size !== null && String(g.lu_size).trim() !== '') {
+        parts.push(`size=${String(g.lu_size).trim().replace(/\s+/g, '')}`);
+      } else if (g.lu_scale !== undefined && g.lu_scale !== null && String(g.lu_scale).trim() !== '') {
+        parts.push(`x${String(g.lu_scale).trim()}`);
+      }
+    }
+    if (luMode === 'refine' || luMode === 'split' || isSame) {
+      const smp = String(g.lu_sampler || '').trim();
+      if (smp) parts.push(`sampler=${smp}`);
+      if (g.lu_spark_warmup !== undefined && g.lu_spark_warmup !== null && String(g.lu_spark_warmup).trim() !== '') {
+        parts.push(`spark-warmup=${Number(g.lu_spark_warmup)}`);
+      }
+    }
+    params.latent_upscaler = base + (parts.length ? ':' + parts.join(':') : '');
+    // Not sent to Tela directly; the Ccc job runner loads this adapter as the
+    // only LoRA for the job (official TaoMate: --lora none --lora adapter:1.0).
+    if (g.lu_adapter) params.refvsr_adapter = g.lu_adapter;
+    if (g.lu_canvas?.path) params.canvas = g.lu_canvas.path;
+  }
+  if (g.anyflow_mode) {
+    const af = anyflow2Config(g.anyflow_mode);
+    if (!af?.adapter?.path || !af?.base?.path) throw new Error('AnyFlow 2.0 适配器或基座未安装');
+    params.anyflow2 = g.anyflow_mode;
+    params.anyflow2_adapter = af.adapter.path;
+    params.anyflow2_base = af.base.path;
+    params.checkpoint_path = af.base.path;
+    params.sampler = 'euler';
+    params.steps = 4;
+    params.cfg = 1;
+    params.shift = '12/3';
+    params.spark = 'on';
+    delete params.knots;
+    params.generation_meta = {
+      ...(params.generation_meta || {}),
+      anyflow2: g.anyflow_mode,
+      scheduler: 'anyflow2-auto',
+      scheduler_preset: 'anyflow2',
+      custom_knots: false,
+    };
+  }
+  if (g.pih3_dwd) {
+    const dd = pih3DwdConfig(g.pih3_dwd);
+    if (!dd?.adapter?.path || !dd?.base?.path) throw new Error('pi-H3 DWD 适配器或基座未安装');
+    const dwdSteps = dd.mode === '2step' ? 2 : 4;
+    params.pih3_dwd = dd.mode;
+    params.pih3_dwd_adapter = dd.adapter.path;
+    params.pih3_dwd_base = dd.base.path;
+    params.checkpoint_path = dd.base.path;
+    params.sampler = 'piflow';
+    params.steps = dwdSteps;
+    params.cfg = 1;
+    params.shift = '12/3';
+    params.spark = 'on';
+    params.audio = String(g.audio_mode || 'auto') === 'none' ? 'none' : 'generate';
+    delete params.knots;
+    params.generation_meta = {
+      ...(params.generation_meta || {}),
+      pih3_dwd: dd.mode,
+      scheduler: 'piflow',
+      scheduler_preset: 'pih3-dwd',
+      custom_knots: false,
+      vae: 'dwd_head',
+    };
+  }
+  if (g.fasth3_omni) {
+    const fm = fastH3Config();
+    if (!fm?.path) throw new Error('FastH3 Omni checkpoint 未安装');
+    params.fasth3_omni = 'on';
+    params.fasth3_checkpoint = fm.path;
+    params.checkpoint_path = fm.path;
+    params.sampler = 'euler';
+    params.steps = 8;
+    params.cfg = 1;
+    params.shift = '12/3';
+    params.spark = 'on';
+    // The Comfy PDD checkpoint has a 32-bin head bank but no pdd_sigmas;
+    // Tela defaults to 6 steps without --steps, while the model card requires 8.
+    delete params.knots;
+    params.generation_meta = {
+      ...(params.generation_meta || {}),
+      fasth3_omni: 'on',
+      scheduler: 'pdd-auto',
+      scheduler_preset: 'fasth3-omni',
+      custom_knots: false,
+      checkpoint: fm.name,
+    };
+  }
+  if (g.plato_mode) {
+    const pc = platoConfig(g.plato_mode);
+    if (!pc?.encoder?.path || !pc?.key?.path) throw new Error('Plato Keys 小文本编码器或投影 key 未安装');
+    params.plato_mode = pc.id;
+    params.plato_encoder = pc.encoder.path;
+    params.plato_key = pc.key.path;
+    params.generation_meta = {
+      ...(params.generation_meta || {}),
+      plato_mode: pc.id,
+      text_encoder: pc.encoder.name,
+      plato_key: pc.key.name,
+      text_quant: pc.quant || 'bf16',
+    };
+  }
   return params;
 }
 
@@ -2912,6 +4623,1206 @@ async function generateAll() {
 }
 function seamlessCount(steps) { return steps.filter(x => x.seamless).length; }
 
+// ------------------------------------------------------ native Tela --shots
+function nativeShotsProjectError() {
+  const s = st();
+  if (Number(s.cfg) > 1 && !String(s.prompt_neg || '').trim()) {
+    return 'CFG > 1 需要先在模型设置里填写负向提示词';
+  }
+  if (s.custom_knots_enabled) {
+    const ck = _parseCustomKnots(s.custom_knots);
+    if (!ck.ok) return `自定义采样曲线无效：${ck.error}`;
+  }
+  return null;
+}
+
+function nativeShotsSupportError(g) {
+  g = advEffectiveGroup(g);
+  if (!g.prompt || !String(g.prompt).trim()) return '未填写提示词';
+  if ((Number(g.frames) || 73) < 5) return '帧数需 ≥ 5（原生多镜头是视频输出）';
+  if (g.seamless) return '不支持 Ccc 无缝接力（39 帧音视频锁）';
+  if ((g.pins || []).some(p => p.path)) return '不支持中间帧锚定（pins）';
+  if (g.control_enabled) return '不支持 ControlNet';
+  if (g.win_enabled || Number(g.prefix_noise_aug) > 0) return '不支持长视频窗口化 / prefix-noise-aug';
+  if (g.edit_canvas?.path || g.edit_mask?.path || g.edit_facefix) return '不支持局部重绘 / FaceFix';
+  if (g.guidance || g.slg || g.dial || dialRackHas(g)) return '不支持 Guidance / SLG / Dial';
+  if (g.remake_enabled) return '不支持 Viggle Remake';
+  if ((g.lu_mode && g.lu_mode !== 'off') || g.lu_adapter || g.lu_canvas?.path) return '不支持 Latent Upscaler / TaoMate';
+  if (g.extend_video?.path) return '不支持 Extend 续写';
+  if (g.dub_video?.path) return '不支持 Dub 仅配音';
+  if (g.audio_custom?.path) return '不支持外部音轨（audio_custom）；可用音频模式或参考音频';
+  if (refAdvHas(g)) return '原生多镜头暂不支持参考素材高级控制（ref-tokens / ref-vlm-drop / 像素预算）';
+  if (g.anyflow_mode) return '不支持 AnyFlow 2.0（请在本组关闭 AnyFlow 后再使用原生多镜头）';
+  if (g.pih3_dwd) return '不支持 pi-H3 1.5 DWD（请在本组关闭 DWD 后再使用原生多镜头）';
+  if (g.plato_mode) return '不支持 Plato Keys 小文本编码器（请在本组关闭 Plato 后再使用原生多镜头）';
+  if (g.fasth3_omni) return '不支持 FastH3 Omni PDD 模型（请在本组关闭 FastH3 后再使用原生多镜头）';
+  const err = groupParamError(g);
+  if (err) return err;
+  return null;
+}
+
+function buildNativeShotsBase(g0) {
+  g0 = advEffectiveGroup(g0);
+  const s = st();
+  const cfgNum = Number(s.cfg);
+  const cfg = s.cfg !== null && s.cfg !== undefined && s.cfg !== '' && Number.isFinite(cfgNum) ? cfgNum : 1;
+  const base = {
+    prompt_neg: s.prompt_neg || '',
+    frames: Number(g0.frames) || 73,
+    size: g0.size || '480x832',
+    seed: s.seed ?? -1,
+    sampler: s.sampler || 'lcm',
+    steps: s.steps || 4,
+    shift: s.scheduler || '12/3',
+    cfg,
+    project_id: pid,
+    preview: 'off',
+    checkpoint_path: s.checkpoint_path || undefined,
+  };
+  const useCustomKnots = !!s.custom_knots_enabled;
+  let knots = null;
+  if (useCustomKnots) {
+    const ck = _parseCustomKnots(s.custom_knots);
+    if (!ck.ok) throw new Error(`自定义采样曲线无效：${ck.error}`);
+    knots = ck.csv;
+  } else {
+    knots = computeKnots(s.scheduler_preset, s.steps || 6, s.scheduler || '12/3');
+  }
+  if (knots) {
+    base.knots = knots;
+    base.steps = knots.split(',').length - 1;
+    const shiftAwarePreset = useCustomKnots || ['simple', 'karras', 'exponential', 'beta57', 'beta'].includes(s.scheduler_preset);
+    if (!shiftAwarePreset) delete base.shift;
+  }
+  base.generation_meta = {
+    native_shots: true,
+    shots: (s.gen_groups || []).length,
+    scheduler: s.scheduler || '',
+    scheduler_preset: useCustomKnots ? 'custom_knots' : (s.scheduler_preset || ''),
+    custom_knots: useCustomKnots,
+    cfg: s.cfg ?? null,
+    accel_lora: s.accel_lora || null,
+    other_loras: s.other_loras || [],
+  };
+  return base;
+}
+
+function shotRefSpec(r, kind) {
+  let spec = String(r.prep_path || r.path || '').replace(/\\/g, '/');
+  if (!spec) return '';
+  if (kind !== 'audio') {
+    if (r.mp) spec += ':' + r.mp;
+    if (r.scope_windows) spec += ':w' + r.scope_windows;
+    if (r.prompt_only) spec += ':prompt';
+  }
+  return spec;
+}
+
+function buildNativeShots(groups, chain) {
+  groups = (groups || []).map(g => advEffectiveGroup(g));
+  const base = buildNativeShotsBase(groups[0]);
+  base.generation_meta = { ...(base.generation_meta || {}), shots: groups.length };
+  base.shots = groups.map((g) => {
+    const shot = { prompt: String(g.prompt || '').trim(), frames: Number(g.frames) || 73 };
+    if (Number(g.seed) > 0) shot.seed = Number(g.seed);
+    if (Number.isFinite(Number(g.keyframe_until)) && Number(g.keyframe_until) > 0) {
+      shot.keyframe_until = Number(g.keyframe_until);
+    }
+    const specs = [];
+    for (const kind of ['image', 'video', 'audio']) {
+      for (const r of (g.refs?.[kind] || [])) {
+        const spec = shotRefSpec(r, kind);
+        if (spec) specs.push(spec);
+      }
+    }
+    if (specs.length) shot.ref = specs;
+    if (g.refmod_name) {
+      const rs = Number.isFinite(Number(g.refmod_strength)) ? Number(g.refmod_strength) : 1;
+      const rc = Math.max(1, Math.min(10, parseInt(g.refmod_copies, 10) || 1));
+      shot.refmod = `${g.refmod_name}:${rs}:${rc}`;
+    }
+    if (g.first_frame?.path) shot.first_frame = String(g.first_frame.path).replace(/\\/g, '/');
+    if (g.last_frame?.path) shot.last_frame = String(g.last_frame.path).replace(/\\/g, '/');
+    const audio = advAudioValue(g);
+    if (audio !== undefined && audio !== null && audio !== '') shot.audio = String(audio).replace(/\\/g, '/');
+    if (!chain) shot.chain = false;
+    return shot;
+  });
+  return base;
+}
+
+function nativeShotsEligible() {
+  const groups = st().gen_groups || [];
+  const eligible = [];
+  const excluded = [];
+  let size = null;
+  let changed = false;
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    changed = normalizeGroupDimension(g) || changed;
+    const why = nativeShotsSupportError(g);
+    if (why) { excluded.push({ i, g, why }); continue; }
+    const gs = String(g.size || '').trim();
+    if (!gs) { excluded.push({ i, g, why: '分辨率未设置' }); continue; }
+    if (size === null) size = gs;
+    if (gs.toLowerCase() !== size.toLowerCase()) {
+      excluded.push({ i, g, why: `分辨率 ${gs} 与首镜 ${size} 不一致` });
+      continue;
+    }
+    eligible.push(g);
+  }
+  if (changed) saveProject({ settings: st() });
+  return { groups, eligible, excluded, size };
+}
+
+function openNativeShotsDialog() {
+  const projErr = nativeShotsProjectError();
+  const { eligible, excluded } = nativeShotsEligible();
+  const tooMany = eligible.length > 64;
+  let message = projErr || '';
+  if (!eligible.length) message = message || '没有可用的镜头：请先填写至少一组提示词并关闭不支持的高级功能。';
+  if (tooMany) message = 'Tela --shots 最多 64 个镜头，请减少生成组或拆分项目。';
+  const box = el(`<div class="col" style="min-width:min(720px,92vw);max-width:760px;gap:10px">
+    <h3>🎬 原生多镜头（Tela --shots）</h3>
+    <div class="muted">把下列生成组作为一个 Tela 任务顺序渲染并拼接成一个视频（同一模型配置/引擎，只加载一次权重）。支持：提示词、帧数、Seed、参考图/视频/音频（含 :mp/:prompt/:w）、首帧/尾帧、keyframe-until、RefMod、各组音频模式。要求所有镜头分辨率一致。不支持：Ccc 无缝接力（39 帧音视频锁）、pins、ControlNet、窗口化、局部重绘/FaceFix、Remake、Latent/TaoMate、Guidance/SLG/Dial、Extend、Dub、外部音轨（audio_custom）、prefix-noise-aug。</div>
+    ${eligible.length ? `<div class="card col" style="gap:4px;padding:10px"><b>将作为镜头（${eligible.length}）：</b>${eligible.map((g, i) => `<div>${i + 1}. ${escHtml(g.name || '组')} · ${Number(g.frames) || 73} 帧 · ${escHtml(g.size || '')}</div>`).join('')}</div>` : ''}
+    ${excluded.length ? `<div class="card col" style="gap:4px;padding:10px;max-height:190px;overflow:auto"><b>将跳过（${excluded.length}）：</b>${excluded.map(x => `<div>${x.i + 1}. ${escHtml(x.g.name || '组')} — ${escHtml(x.why)}</div>`).join('')}</div>` : ''}
+    <label class="adv-check"><input type="checkbox" id="ns-chain"> <span>镜头衔接：勾选后第 2 镜起用上一镜末帧续接（不勾选 = 各镜头独立；显式首帧的镜头仍优先用其首帧）</span></label>
+    <div class="row"><span class="muted grow" id="ns-msg">${escHtml(message)}</span><button class="btn ok" id="ns-ok" ${(!eligible.length || projErr || tooMany) ? 'disabled' : ''}>提交原生多镜头</button><button class="btn ghost" id="ns-cancel" type="button">取消</button></div>
+  </div>`);
+  openModal(box);
+  box.querySelector('#ns-cancel').onclick = closeModal;
+  box.querySelector('#ns-ok').onclick = async () => {
+    const msg = box.querySelector('#ns-msg');
+    if (eligible.length === 0 || projErr || tooMany) return;
+    await flushSave();
+    if (_saveState === 'error') { msg.textContent = '当前设置尚未保存，请先重试保存'; return; }
+    try {
+      const params = buildNativeShots(eligible, !!box.querySelector('#ns-chain').checked);
+      const j = await api.createJob({ type: 'render', title: `🎬 原生多镜头 · ${eligible.length} 镜`, params });
+      closeModal();
+      jobs = await api.jobs().catch(() => jobs);
+      refreshGroupPreviews();
+      toast(`🎬 已排队原生多镜头：${eligible.length} 镜 → 一个视频（${j.id}）` +
+        (excluded.length ? `；跳过 ${excluded.length} 组` : '') + ' — 点顶栏「队列」查看进度', 'ok', 9000);
+    } catch (e) {
+      msg.textContent = `提交失败：${e.message}`;
+    }
+  };
+}
+
+// ------------------------------------------------------ latent handoff (CLI)
+function latentTotalSteps() {
+  const s = st();
+  if (s.custom_knots_enabled) {
+    const ck = _parseCustomKnots(s.custom_knots);
+    return ck.ok ? ck.steps : 0;
+  }
+  const kn = computeKnots(s.scheduler_preset, s.steps || 6, s.scheduler || '12/3');
+  return kn ? kn.split(',').length - 1 : (parseInt(s.steps, 10) || 0);
+}
+
+function latentSupportError(g, mode) {
+  g = advEffectiveGroup(g);
+  const base = groupParamError(g);
+  if (base) return base;
+  if ((Number(g.frames) || 73) < 5) return 'Latent 交接需要视频输出（帧数 ≥ 5）';
+  if (g.seamless) return 'Latent 交接暂不支持 Ccc 无缝接力（39 帧音视频锁）';
+  if (g.anyflow_mode) return 'Latent 交接暂不支持 AnyFlow 2.0';
+  if (g.pih3_dwd) return 'Latent 交接暂不支持 pi-H3 1.5 DWD（DWD 直接输出像素，无 latent 可交接）';
+  if (g.plato_mode) return 'Latent 交接暂不支持 Plato Keys 小文本编码器；请关闭 Plato 后再交接';
+  if (g.fasth3_omni) return 'Latent 交接暂不支持 FastH3 Omni PDD 模型；请关闭 FastH3 后再交接';
+  if (g.remake_enabled) return 'Latent 交接暂不支持 Viggle Remake';
+  if (g.dub_video?.path) return 'Latent 交接暂不支持仅配音 Dub';
+  if ((g.lu_mode && g.lu_mode !== 'off') || g.lu_adapter || g.lu_canvas?.path) {
+    return 'Latent 交接暂不支持潜空间放大 / TaoMate-RefVSR';
+  }
+  if (mode === 'stop') {
+    if (g.control_enabled) return '早停交接暂不支持 ControlNet；可改用完整 latent 导出';
+    if (g.edit_canvas?.path || g.edit_mask?.path || g.edit_facefix) return '早停交接暂不支持局部重绘 / FaceFix';
+    if (g.extend_video?.path) return '早停交接暂不支持 Extend 续写';
+    if (g.win_enabled) return '早停交接暂不支持长视频窗口化';
+    if (Number(g.prefix_noise_aug) > 0) return '早停交接暂不支持 prefix-noise-aug';
+    const audio = advAudioValue(g);
+    if (audio === undefined || audio === null || audio === '') {
+      return '早停交接需要把音频模式明确设为 generate 或 none（自动 + 音频参考的未定模式暂不支持）';
+    }
+    if (!['generate', 'none'].includes(String(audio).toLowerCase())) {
+      return '早停交接仅支持音频模式 generate 或 none（不支持 forced / 外部音轨）';
+    }
+    if (latentTotalSteps() < 2) return '当前采样总步数不足 2，无法早停';
+  }
+  return null;
+}
+
+function requestSnapshotError(g) {
+  g = advEffectiveGroup(g);
+  if (g.win_enabled) return '保存 Request 快照不支持长视频窗口化（Tela --save-request 限制）';
+  if (g.control_enabled) return '保存 Request 快照暂不支持 ControlNet';
+  if (g.edit_facefix) return '保存 Request 快照暂不支持 FaceFix';
+  return null;
+}
+
+async function openLatentDialog() {
+  const groups = st().gen_groups || [];
+  const box = el(`<div class="col" style="gap:10px;width:min(920px,94vw);max-height:90vh;overflow:auto">
+    <div class="row" style="align-items:center;gap:8px">
+      <h3 class="grow" style="margin:0">🧬 Latent 交接（Tela 原生）</h3>
+      <button type="button" class="btn small ghost" id="lt-close">关闭</button>
+    </div>
+    <div class="muted" style="line-height:1.6">导出完整 latent（<code>decode=off</code>）或早停半程（<code>--stop-after-step k</code>）；之后可用 <code>--resume-step k</code> 续跑后半程或用 <code>tela decode</code> 解码，避免 VAE 往返。导出时可同时保存 <code>--save-request</code> Request 快照，之后可从 Request 精确重采样：只跑采样、跳过文本/参考编码，并复用快照内的 seed/噪声、步数、采样器、CFG 与位移。导出与重采样都使用 Tela CLI，会先释放 serve 的显存与内存权重；完成后点「刷新」。<br>当前首版支持普通 H3 视频组；原生多镜头、无缝接力、Remake、Dub、Latent Upscaler/TaoMate 不在本界面导出。早停交接仅支持单程渲染（不支持 ControlNet、局部重绘/FaceFix、Extend、窗口化、prefix-noise-aug），音频模式须为 generate 或 none。保存 Request 快照不支持窗口化、ControlNet 与 FaceFix。</div>
+    <div class="card col" style="gap:8px">
+      <b>从生成组导出</b>
+      <div class="grid2">
+        <div><label for="lt-group">生成组</label><select id="lt-group">${groups.map((g, i) =>
+          `<option value="${i}">${i + 1}. ${escHtml(g.name || '组')} · ${escHtml(g.size || '')} · ${Number(g.frames) || 73} 帧</option>`).join('')}</select></div>
+        <div><label for="lt-mode">导出模式</label><select id="lt-mode">
+          <option value="export">导出完整 latent（decode=off）</option>
+          <option value="stop">早停半程（stop-after-step，之后可续跑）</option>
+        </select></div>
+      </div>
+      <div class="grid2" id="lt-stop-row">
+        <div><label for="lt-stop-step">早停步数 k（1 ～ 总步数 - 1）</label><input type="number" id="lt-stop-step" min="1" step="1"></div>
+        <div><label>预览</label><label class="adv-check"><input type="checkbox" id="lt-preview"> <span>同时用 --stop-preview 生成 MP4 预览</span></label></div>
+      </div>
+      <div class="row" style="gap:8px;align-items:center">
+        <label class="adv-check"><input type="checkbox" id="lt-save-request"> <span>同时保存 Request 快照（<code>--save-request</code>）</span></label>
+      </div>
+      <div class="muted">Request 快照保存已解析的文本/参考条件、模型 profile 与原始采样信息，可在下方「Request 快照」卡片中跳过编码重新采样。窗口化、ControlNet、FaceFix 不适用；需要新 seed/步数请回生成组重新导出。</div>
+      <div class="muted" id="lt-group-hint"></div>
+      <div class="row" style="gap:8px;align-items:center"><span class="muted grow" id="lt-msg"></span><button type="button" class="btn ok" id="lt-start">加入队列导出</button></div>
+    </div>
+    <div class="card col" style="gap:8px">
+      <div class="row" style="gap:8px;align-items:center">
+        <b class="grow">Request 快照（本项目）</b>
+        <button type="button" class="btn small ghost" id="lt-req-refresh">刷新</button>
+        <button type="button" class="btn small ghost" id="lt-req-folder">打开文件夹</button>
+      </div>
+      <div class="muted">Request 快照由「同时保存 Request 快照」生成。Tela 的 <code>--request</code> 复用快照内固化的 seed/噪声、步数、采样器、CFG 与位移，只跑采样并跳过 Qwen3-VL 文本编码与参考编码；在本卡片不能改 seed/步数。重采样结果是完整 latent，会出现在上方列表，可再解码为视频。注意：Tela 0.6.1 的 <code>--request</code> 只写出 video latent，重采样视频无音轨；需要声音请使用原导出/早停 latent。</div>
+      <div class="row" style="gap:8px;align-items:center"><span class="muted grow" id="lt-req-msg"></span></div>
+      <div id="lt-req-list" class="col" style="gap:6px"><span class="muted">读取中…</span></div>
+    </div>
+    <div class="card col" style="gap:8px">
+      <div class="row" style="gap:8px;align-items:center">
+        <b class="grow">已有 latent（本项目）</b>
+        <button type="button" class="btn small ghost" id="lt-refresh">刷新</button>
+        <button type="button" class="btn small ghost" id="lt-folder">打开文件夹</button>
+      </div>
+      <div class="muted">完整 latent 可解码；早停半程 latent 需先续跑，完成后才能得到视频。续跑会复用导出时记录的提示词、参考、seed、采样设置与模型 profile。</div>
+      <div class="row" style="gap:8px;align-items:center"><span class="muted grow" id="lt-list-msg"></span></div>
+      <div id="lt-list" class="col" style="gap:6px"><span class="muted">读取中…</span></div>
+    </div>
+  </div>`);
+  openModal(box);
+  const groupSel = box.querySelector('#lt-group');
+  const modeSel = box.querySelector('#lt-mode');
+  const stopRow = box.querySelector('#lt-stop-row');
+  const stepIn = box.querySelector('#lt-stop-step');
+  const previewChk = box.querySelector('#lt-preview');
+  const saveReqChk = box.querySelector('#lt-save-request');
+  const hintEl = box.querySelector('#lt-group-hint');
+  const msgEl = box.querySelector('#lt-msg');
+  const listMsg = box.querySelector('#lt-list-msg');
+  const reqMsgEl = box.querySelector('#lt-req-msg');
+  const startBtn = box.querySelector('#lt-start');
+  const listEl = box.querySelector('#lt-list');
+  const reqListEl = box.querySelector('#lt-req-list');
+  const defaultStop = () => {
+    const total = latentTotalSteps();
+    return total >= 2 ? Math.max(1, Math.min(total - 1, Math.floor(total / 2))) : 1;
+  };
+  const currentGroup = () => groups[Number(groupSel.value)] || groups[0];
+  const refreshGroupUI = () => {
+    const g = currentGroup();
+    const mode = modeSel.value;
+    stopRow.style.display = mode === 'stop' ? '' : 'none';
+    const total = latentTotalSteps();
+    if (mode === 'stop') {
+      const k = parseInt(stepIn.value, 10);
+      if (!Number.isFinite(k) || k < 1 || k >= total) stepIn.value = String(defaultStop());
+      stepIn.max = String(Math.max(1, total - 1));
+      stepIn.disabled = total < 2;
+    }
+    if (!g) {
+      msgEl.textContent = '没有生成组';
+      hintEl.textContent = '';
+      startBtn.disabled = true;
+      return;
+    }
+    const perr = nativeShotsProjectError();
+    const gerr = latentSupportError(g, mode);
+    const reqErr = saveReqChk.checked ? requestSnapshotError(g) : '';
+    let msg = perr || gerr || reqErr || '';
+    if (!msg && mode === 'stop') {
+      const k = parseInt(stepIn.value, 10);
+      if (!Number.isFinite(k) || k < 1 || k >= total) msg = `早停步数需在 1 ～ ${Math.max(1, total - 1)} 之间（当前共 ${total} 步）`;
+    }
+    hintEl.textContent = `${g.name || '组'} · ${g.size || '未知分辨率'} · ${Number(g.frames) || 73} 帧 · 本组采样 ${total} 步` +
+      (gerr ? ` · 不兼容：${gerr}` : '') +
+      (reqErr ? ` · Request 快照不兼容：${reqErr}` : '');
+    msgEl.textContent = msg;
+    startBtn.disabled = !!msg;
+  };
+  const loadLatents = async () => {
+    listMsg.textContent = '';
+    listEl.innerHTML = '<span class="muted">读取中…</span>';
+    let data = { items: [] };
+    try { data = await api.latents(pid); }
+    catch (e) { listEl.innerHTML = `<span class="muted">读取失败：${escHtml(e.message)}</span>`; return; }
+    const items = data.items || [];
+    if (!items.length) {
+      listEl.innerHTML = '<span class="muted">还没有 latent。导出一个完整 latent 或早停半程后，会出现在这里。</span>';
+      return;
+    }
+    listEl.innerHTML = items.map((item) => {
+      const kind = String(item.kind || 'unknown');
+      const requestVideoOnly = !!item.source_request && item.latent_audio === false;
+      const kindLabel = requestVideoOnly ? '完整（Request 重采样，仅视频无音轨）'
+        : kind === 'full' ? '完整' : kind === 'stop'
+          ? `早停 ${Number(item.stop_after_step) || 0}/${Number(item.total_steps) || 0}` : '外部 latent';
+      const preview = item.preview_path
+        ? `<a class="btn small ghost" href="${escHtml(mediaUrl(item.preview_path))}" target="_blank" rel="noopener">▶ 早停预览</a>` : '';
+      const actions = [];
+      if (item.resumable) actions.push(`<button type="button" class="btn small ok" data-lt-act="resume" data-lt-path="${escHtml(item.path)}" data-lt-title="${escHtml(item.title || item.name)}">▶ 续跑后半程</button>`);
+      if (item.decodable) actions.push(`<button type="button" class="btn small" data-lt-act="decode" data-lt-path="${escHtml(item.path)}" data-lt-title="${escHtml(item.title || item.name)}">🎬 解码为视频</button>`);
+      const meta = [kindLabel, item.size_mb != null ? `${item.size_mb} MB` : '', item.model || '',
+        item.group_name ? `组：${item.group_name}` : '', item.seed_used ? `seed ${item.seed_used}` : ''].filter(Boolean).join(' · ');
+      return `<div class="card col" style="gap:4px;padding:10px">
+        <div><b>${escHtml(item.title || item.name)}</b> <span class="muted">${escHtml(meta)}</span></div>
+        <div class="muted" style="word-break:break-all">${escHtml(item.name)}</div>
+        <div class="row" style="gap:8px;flex-wrap:wrap">${actions.join('')}${preview}</div>
+      </div>`;
+    }).join('');
+  };
+  const loadRequests = async () => {
+    reqMsgEl.textContent = '';
+    reqListEl.innerHTML = '<span class="muted">读取中…</span>';
+    let data = { items: [] };
+    try { data = await api.requests(pid); }
+    catch (e) { reqListEl.innerHTML = `<span class="muted">读取失败：${escHtml(e.message)}</span>`; return; }
+    const items = data.items || [];
+    if (!items.length) {
+      reqListEl.innerHTML = '<span class="muted">还没有 Request 快照。勾选上方「同时保存 Request 快照」并导出 latent 后，会出现在这里。</span>';
+      return;
+    }
+    reqListEl.innerHTML = items.map((item) => {
+      const meta = [
+        `${Number(item.total_steps) || 0} 步`,
+        item.sampler ? `采样器 ${item.sampler}` : '',
+        item.cfg !== null && item.cfg !== undefined && item.cfg !== '' ? `CFG ${item.cfg}` : '',
+        item.shift ? `位移 ${item.shift}` : '',
+        item.seed_used !== null && item.seed_used !== undefined ? `seed ${item.seed_used}` : '',
+        item.size || '',
+        item.frames ? `${Number(item.frames) || 0} 帧` : '',
+        item.size_mb != null ? `${item.size_mb} MB` : '',
+        item.model || '',
+        item.group_name ? `组：${item.group_name}` : ''
+      ].filter(Boolean).join(' · ');
+      const prompt = String(item.prompt || '').trim().replace(/\s+/g, ' ').slice(0, 140);
+      const action = item.replayable
+        ? `<button type="button" class="btn small ok" data-lt-req-act="sample" data-lt-req-path="${escHtml(item.path)}" data-lt-req-title="${escHtml(item.title || item.name)}">⚡ 精确重采样为视频 latent（无音轨）</button>`
+        : '<span class="muted">缺少 replay_args，暂不能重采样</span>';
+      return `<div class="card col" style="gap:4px;padding:10px">
+        <div><b>${escHtml(item.title || item.name)}</b> <span class="muted">${escHtml(meta)}</span></div>
+        <div class="muted" style="word-break:break-all">${escHtml(item.name)}</div>
+        ${prompt ? `<div class="muted" style="line-height:1.5">${escHtml(prompt)}${String(item.prompt || '').length > 140 ? '…' : ''}</div>` : ''}
+        <div class="row" style="gap:8px;flex-wrap:wrap">${action}</div>
+      </div>`;
+    }).join('');
+  };
+  modeSel.onchange = () => {
+    if (modeSel.value === 'stop') stepIn.value = String(defaultStop());
+    refreshGroupUI();
+  };
+  groupSel.onchange = refreshGroupUI;
+  stepIn.onchange = refreshGroupUI;
+  saveReqChk.onchange = refreshGroupUI;
+  box.querySelector('#lt-close').onclick = closeModal;
+  box.querySelector('#lt-refresh').onclick = async () => { await Promise.all([loadLatents(), loadRequests()]); };
+  box.querySelector('#lt-req-refresh').onclick = loadRequests;
+  box.querySelector('#lt-folder').onclick = async () => {
+    try { await api.openProjectFolder(pid, 'latents'); }
+    catch (e) { toast(`打开文件夹失败：${e.message}`, 'err', 5000); }
+  };
+  box.querySelector('#lt-req-folder').onclick = async () => {
+    try { await api.openProjectFolder(pid, 'requests'); }
+    catch (e) { toast(`打开文件夹失败：${e.message}`, 'err', 5000); }
+  };
+  startBtn.onclick = async () => {
+    await flushSave();
+    if (_saveState === 'error') { msgEl.textContent = '当前设置尚未保存，请先重试保存'; return; }
+    const g = currentGroup();
+    if (!g) return;
+    syncPromptEditor(g);
+    const mode = modeSel.value;
+    const reqErr = saveReqChk.checked ? requestSnapshotError(g) : '';
+    const err = nativeShotsProjectError() || latentSupportError(g, mode) || reqErr;
+    if (err) { msgEl.textContent = err; return; }
+    const params = buildGroupParams(g);
+    params.latent_mode = mode;
+    params.group_name = g.name || '';
+    if (saveReqChk.checked) params.latent_save_request = true;
+    if (mode === 'stop') {
+      params.latent_stop_step = parseInt(stepIn.value, 10);
+      params.latent_preview = !!previewChk.checked;
+    }
+    const title = (mode === 'export' ? '🧬 导出完整 latent' : `🧬 早停 latent ${params.latent_stop_step}/${params.steps || latentTotalSteps()}`) + ` · ${g.name || '组'}`;
+    startBtn.disabled = true;
+    msgEl.textContent = '提交中…';
+    try {
+      const j = await api.createJob({ type: 'latent', title, params });
+      jobs = await api.jobs().catch(() => jobs);
+      refreshGroupPreviews();
+      msgEl.textContent = `已入队 ${j.id}，完成后点「刷新」；任务使用 Tela CLI，会先释放 serve。${saveReqChk.checked ? '完成后 Request 快照会出现在下方。' : ''}`;
+      toast(`🧬 已加入队列：${j.id} — 点顶栏「队列」查看进度`, 'ok', 7000);
+      startBtn.disabled = false;   // allow queueing another export with the same settings
+    } catch (e) {
+      msgEl.textContent = `提交失败：${e.message}`;
+      toast(`Latent 提交失败：${e.message}`, 'err', 8000);
+      startBtn.disabled = false;
+    }
+  };
+  listEl.onclick = async (ev) => {
+    const btn = ev.target.closest('button[data-lt-act]');
+    if (!btn || !listEl.contains(btn)) return;
+    const act = btn.dataset.ltAct;
+    const latentPath = btn.dataset.ltPath || '';
+    const title = btn.dataset.ltTitle || 'latent';
+    if (!latentPath) return;
+    btn.disabled = true;
+    listMsg.textContent = act === 'resume' ? '提交续跑…' : '提交解码…';
+    try {
+      const j = await api.createJob({ type: 'latent',
+        title: `🧬 ${act === 'resume' ? '续跑' : '解码'} latent · ${title}`,
+        params: { latent_mode: act === 'resume' ? 'resume' : 'decode', latent_path: latentPath, project_id: pid } });
+      jobs = await api.jobs().catch(() => jobs);
+      refreshGroupPreviews();
+      listMsg.textContent = `已入队 ${j.id}，完成后点「刷新」。`;
+      toast(`🧬 已加入队列：${j.id} — 点顶栏「队列」查看进度`, 'ok', 7000);
+    } catch (e) {
+      listMsg.textContent = `提交失败：${e.message}`;
+      toast(`Latent 提交失败：${e.message}`, 'err', 8000);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  reqListEl.onclick = async (ev) => {
+    const btn = ev.target.closest('button[data-lt-req-act]');
+    if (!btn || !reqListEl.contains(btn)) return;
+    const act = btn.dataset.ltReqAct;
+    const requestPath = btn.dataset.ltReqPath || '';
+    const title = btn.dataset.ltReqTitle || 'Request';
+    if (act !== 'sample' || !requestPath) return;
+    btn.disabled = true;
+    reqMsgEl.textContent = '提交 Request 重采样…';
+    try {
+      const j = await api.createJob({ type: 'latent',
+        title: `⚡ Request 重采样 · ${title}`,
+        params: { latent_mode: 'request', request_path: requestPath, project_id: pid } });
+      jobs = await api.jobs().catch(() => jobs);
+      refreshGroupPreviews();
+      reqMsgEl.textContent = `已入队 ${j.id}，完成后点「刷新」；结果会出现在上方 latent 列表，可再解码。`;
+      toast(`⚡ 已加入队列：${j.id} — 点顶栏「队列」查看进度`, 'ok', 7000);
+    } catch (e) {
+      reqMsgEl.textContent = `提交失败：${e.message}`;
+      toast(`Request 重采样提交失败：${e.message}`, 'err', 8000);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  refreshGroupUI();
+  await Promise.all([loadLatents(), loadRequests()]);
+}
+
+// ------------------------------------------------------ H3-Image studio
+function h3ImageModelsFrom(modelsData) {
+  const out = [];
+  const seenPaths = new Set();
+  const seenNames = new Set();
+  const add = (f, bundled) => {
+    const path = String(f?.path || '');
+    const name = String(f?.name || path.split(/[\\/]/).pop() || '');
+    if (!path || !/\.safetensors$/i.test(name) || !/image/i.test(name)) return;
+    if (!/(int8|bf16)/i.test(name)) return;   // H3-Image INT8/BF16 (not GGUF/W4A8 yet)
+    const keyPath = path.toLowerCase();
+    const keyName = name.toLowerCase();
+    if (seenPaths.has(keyPath) || seenNames.has(keyName)) return;
+    seenPaths.add(keyPath);
+    seenNames.add(keyName);
+    out.push({ name, path, bundled: !!bundled });
+  };
+  // 与 Ideogram 解析一致：设置里关联的 ComfyUI 目录优先，项目 models 只作回退。
+  for (const f of (modelsData?.h3_diffusion || [])) add(f, false);
+  for (const f of (modelsData?.bundled?.diffusion_models || [])) add(f, true);
+  return out;
+}
+
+async function openTelaFromDialog() {
+  if (!pid) { toast('请先进入一个项目，再使用元数据再创作', 'warn'); return; }
+  const state = { source: '', name: '', spec: null, kind: 'video', pollToken: 0 };
+  const box = el(`<div class="col" style="gap:10px;width:min(900px,96vw);max-height:92vh;overflow:auto">
+    <div class="row" style="align-items:center;gap:8px">
+      <h3 class="grow" style="margin:0">📜 从 Tela 元数据再创作</h3>
+      <button type="button" class="btn small ghost" id="tf-close">关闭</button>
+    </div>
+    <div class="muted" style="line-height:1.6">
+      上传由 <b>Tela CLI</b> 生成且带 <code>tela</code> metadata 的文件：视频 MP4 或图片 PNG/JPG/WebP（默认 <code>--metadata embed</code>），
+      也可上传 <code>--metadata sidecar</code> 的 RenderSpec JSON。Ccc 通过 serve 生成的普通视频/图片不带 Tela metadata，不能直接作为本功能输入。
+      读取后可 1:1 重跑，或覆盖提示词 / Seed / 尺寸；视频还支持帧数覆盖。视频结果保存到本项目 <code>videos/</code>，图片结果保存到 <code>images/</code>，
+      都会重新嵌入 metadata，可继续再创作。
+    </div>
+    <div class="card col" style="gap:6px">
+      <label for="tf-file">Tela 元数据文件（视频 .mp4 / 图片 .png .jpg .webp / 侧车 .json）</label>
+      <input type="file" id="tf-file" accept="video/mp4,image/png,image/jpeg,image/webp,application/json,.mp4,.png,.jpg,.jpeg,.webp,.json">
+      <div id="tf-file-name" class="muted">尚未上传</div>
+    </div>
+    <div id="tf-info" class="card col" style="display:none;gap:4px"></div>
+    <div id="tf-fields" class="card col" style="display:none;gap:8px">
+      <label>提示词（默认使用元数据值，可编辑；清空则保持元数据）</label>
+      <textarea id="tf-prompt" style="min-height:120px"></textarea>
+      <div class="row" style="gap:12px;flex-wrap:wrap">
+        <label>Seed 覆盖（留空保持）<input id="tf-seed" type="number" min="1" step="1" style="width:130px"></label>
+        <label>尺寸覆盖（留空保持，如 832x1216）<input id="tf-size" type="text" style="width:160px"></label>
+        <label>帧数覆盖（留空保持）<input id="tf-frames" type="number" min="5" step="1" style="width:110px"></label>
+      </div>
+      <div class="row" style="gap:8px;align-items:center">
+        <button type="button" class="btn ok" id="tf-go">开始再创作</button>
+        <span id="tf-status" class="muted"></span>
+      </div>
+    </div>
+  </div>`);
+  const fileIn = box.querySelector('#tf-file');
+  const fileName = box.querySelector('#tf-file-name');
+  const info = box.querySelector('#tf-info');
+  const fields = box.querySelector('#tf-fields');
+  const promptTa = box.querySelector('#tf-prompt');
+  const seedIn = box.querySelector('#tf-seed');
+  const sizeIn = box.querySelector('#tf-size');
+  const framesIn = box.querySelector('#tf-frames');
+  const status = box.querySelector('#tf-status');
+  const goBtn = box.querySelector('#tf-go');
+  const setStatus = (t) => { status.textContent = t || ''; };
+  box.querySelector('#tf-close').onclick = () => {
+    state.pollToken++;
+    closeModal();
+  };
+
+  fileIn.onchange = async () => {
+    const file = fileIn.files && fileIn.files[0];
+    if (!file) return;
+    state.pollToken++;
+    state.source = '';
+    state.spec = null;
+    state.kind = 'video';
+    framesIn.disabled = false;
+    state.name = file.name;
+    fileName.textContent = file.name;
+    info.style.display = 'none';
+    fields.style.display = 'none';
+    goBtn.disabled = true;
+    try {
+      setStatus('上传并读取 Tela 元数据…');
+      const up = await api.upload(file, pid, 'clip');
+      state.source = up.path;
+      const r = await api.telaFromInspect(up.path);
+      const spec = r.spec || {};
+      state.spec = spec;
+      const ext = String(state.name || '').split('.').pop().toLowerCase();
+      const isImage = Number(spec.frames) === 1 || ['png', 'jpg', 'jpeg', 'webp'].includes(ext);
+      state.kind = isImage ? 'image' : 'video';
+      promptTa.value = String(spec.prompt || '');
+      seedIn.value = '';
+      sizeIn.value = '';
+      framesIn.value = '';
+      framesIn.disabled = isImage;
+      seedIn.placeholder = spec.seed != null ? `保持 ${spec.seed}` : '保持元数据';
+      if (spec.width && spec.height) sizeIn.placeholder = `保持 ${spec.width}x${spec.height}`;
+      else sizeIn.placeholder = '保持元数据';
+      framesIn.placeholder = isImage ? '图片固定 1 帧' : (spec.frames != null ? `保持 ${spec.frames}` : '保持元数据');
+      const ck = String(spec.checkpoint || '').split(/[\\/]/).pop();
+      info.innerHTML = `<b>已读取 Tela 元数据</b>
+        <div>类型：${isImage ? '图片（输出 .png，保存到 images/）' : '视频（输出 .mp4，保存到 videos/）'} · Checkpoint：<code>${escHtml(ck || '未知')}</code> · family=${escHtml(String(spec.family || '?'))} · format=${escHtml(String(spec.format || '?'))}</div>
+        <div>原始参数：${escHtml(String(spec.width || '?'))}×${escHtml(String(spec.height || '?'))} · ${escHtml(String(spec.frames || '?'))} 帧 · CFG ${escHtml(String(spec.cfg ?? '?'))} · Seed ${escHtml(String(spec.seed ?? '?'))}</div>
+        <div class="muted">元数据输出模式：${escHtml(String(spec.metadata || '?'))}；新输出始终使用 embed。</div>`;
+      info.style.display = '';
+      fields.style.display = '';
+      goBtn.disabled = false;
+      setStatus('已读取元数据，可提交 1:1 再创作或填写覆盖项。');
+    } catch (e) {
+      state.spec = null;
+      state.source = '';
+      state.kind = 'video';
+      framesIn.disabled = false;
+      info.style.display = 'none';
+      fields.style.display = 'none';
+      setStatus(`读取失败：${e.message || e}`);
+    }
+  };
+
+  goBtn.onclick = async () => {
+    const spec = state.spec;
+    if (!state.source || !spec) { setStatus('请先上传并读取 Tela 元数据文件'); return; }
+    const basePrompt = String(spec.prompt || '').trim();
+    const pval = promptTa.value.trim();
+    const effectivePrompt = pval || basePrompt;
+    if (!effectivePrompt) { setStatus('元数据没有提示词，请填写提示词'); return; }
+    const params = {
+      project_id: pid,
+      tela_from_source: state.source,
+      prompt: effectivePrompt,
+    };
+    if (pval && pval !== basePrompt) params.tela_from_prompt_override = pval;
+    const seedRaw = seedIn.value.trim();
+    if (seedRaw) {
+      const n = Number(seedRaw);
+      if (!Number.isInteger(n) || n < 1) { setStatus('Seed 覆盖需要是 ≥1 的整数'); return; }
+      params.tela_from_seed = n;
+    }
+    const sizeRaw = sizeIn.value.trim();
+    if (sizeRaw) {
+      const mm = /^(\d{2,5})\s*[xX]\s*(\d{2,5})$/.exec(sizeRaw);
+      if (!mm) { setStatus('尺寸覆盖格式应为 WxH，例如 832x1216'); return; }
+      const w = Number(mm[1]), h = Number(mm[2]);
+      if (w < 32 || h < 32 || w % 32 !== 0 || h % 32 !== 0) { setStatus('尺寸覆盖的宽高需要是 32 的正整数倍'); return; }
+      params.tela_from_size = `${w}x${h}`;
+    }
+    const framesRaw = framesIn.value.trim();
+    if (state.kind === 'image') {
+      if (framesRaw) { setStatus('图片元数据再创作不支持帧数覆盖'); return; }
+    } else if (framesRaw) {
+      const n = Number(framesRaw);
+      if (!Number.isInteger(n) || n < 5) { setStatus('帧数覆盖需要是 ≥5 的整数'); return; }
+      params.tela_from_frames = n;
+    }
+    goBtn.disabled = true;
+    setStatus('提交中…');
+    try {
+      const j = await api.createJob({ type: state.kind === 'image' ? 'image' : 'render', title: `📜 元数据再创作 · ${state.name}`, params });
+      state.pollToken++;
+      const myToken = state.pollToken;
+      jobs = await api.jobs().catch(() => jobs);
+      setStatus(`已入队 ${j.id}；CLI 将复用元数据模型参数并释放引擎内存…`);
+      toast(`📜 已加入队列：${j.id}`, 'ok', 5000);
+      (async () => {
+        while (myToken === state.pollToken && document.body.contains(box)) {
+          await new Promise(resolve => setTimeout(resolve, 2000));
+          if (myToken !== state.pollToken || !document.body.contains(box)) return;
+          let job;
+          try { job = await api.getJob(j.id); } catch { return; }
+          setStatus(`任务 ${j.id} · ${job.status}${job.stage ? ' · ' + job.stage : ''}`);
+          if (job.status === 'done') {
+            jobs = await api.jobs().catch(() => jobs);
+            setStatus(`完成：${job.title || j.id}（已保存到项目 ${state.kind === 'image' ? 'images/' : 'videos/'}）`);
+            if (state.kind === 'image') toast('图片已保存到项目图片库，可在「🖼 H3 图片」查看', 'ok', 4500);
+            else { try { renderClips(document.getElementById('pj-clips')); } catch { /* next poll */ } }
+            goBtn.disabled = false;
+            return;
+          }
+          if (job.status === 'failed' || job.status === 'cancelled') {
+            setStatus(`任务${job.status}${job.error ? '：' + String(job.error).slice(0, 300) : ''}`);
+            goBtn.disabled = false;
+            return;
+          }
+        }
+      })();
+    } catch (e) {
+      goBtn.disabled = false;
+      setStatus(`提交失败：${e.message || e}`);
+    }
+  };
+  openModal(box);
+}
+
+async function openImageStudio() {
+  if (!pid) {
+    toast('请先进入一个项目，再使用 H3 图片', 'warn');
+    return;
+  }
+  let modelsData = null;
+  try { modelsData = await api.getModels(); }
+  catch (e) { modelsData = models || null; }
+  const imageModels = h3ImageModelsFrom(modelsData);
+  const sizePresets = [
+    ['1024x1024', '1024×1024 · 1:1'],
+    ['832x1216', '832×1216 · 2:3'],
+    ['1216x832', '1216×832 · 3:2'],
+    ['768x1344', '768×1344 · 9:16'],
+    ['1344x768', '1344×768 · 16:9'],
+    ['1024x1536', '1024×1536 · 2:3'],
+    ['1536x1024', '1536×1024 · 3:2'],
+    ['1536x1536', '1536×1536 · 1:1'],
+    ['2048x2048', '2048×2048 · 1:1'],
+    ['custom', '自定义 WxH…'],
+  ];
+  const box = el(`<div class="col" style="gap:10px;width:min(1120px,96vw);max-height:92vh;overflow:auto">
+    <div class="row" style="align-items:center;gap:8px">
+      <h3 class="grow" style="margin:0">🖼 H3 图片（MiniMax-H3-Image · Tela）</h3>
+      <button type="button" class="btn small ghost" id="ims-close">关闭</button>
+    </div>
+    <div class="muted" style="line-height:1.6">后端会自动把 serve 切到 H3-Image：官方 6 步 euler / CFG 1 / LoRAs none / 2D Image VAE；下一次普通视频任务会自动切回项目模型。参考图可在提示词中用 <code>&lt;Picture 1&gt;</code> 引用（最多 9 张）；生成结果保存到本项目 <code>images/</code>。</div>
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:12px;align-items:start">
+      <div class="col" style="gap:10px">
+        <div class="card col" style="gap:6px">
+          <label for="ims-prompt">提示词</label>
+          <textarea id="ims-prompt" style="min-height:150px" placeholder="描述想要的画面：主体、构图、风格、光影…&#10;有参考图时可用 <Picture 1> 引用"></textarea>
+          <div class="muted">参考图只是参考条件，不会直接复制原图像素；可点下方参考图标签插入 <code>&lt;Picture n&gt;</code>。</div>
+        </div>
+        <div class="card col" style="gap:6px">
+          <b id="ims-ref-title">参考图（0/9）</b>
+          <div id="ims-refs" class="row" style="flex-wrap:wrap;gap:6px"></div>
+          <div class="row"><button type="button" class="btn small ghost" id="ims-add-ref">＋ 上传参考图</button><input type="file" id="ims-file" accept="image/*" multiple style="display:none"></div>
+          <div class="muted">参考图上传到本项目 refs/；留空则为纯文生图。</div>
+        </div>
+        <div class="card col" style="gap:8px">
+          <div class="row" style="gap:8px;align-items:center">
+            <b class="grow">项目图片</b>
+            <button type="button" class="btn small ghost" id="ims-refresh">刷新</button>
+            <button type="button" class="btn small ghost" id="ims-folder">打开文件夹</button>
+          </div>
+          <div id="ims-gallery" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px"><span class="muted">读取中…</span></div>
+        </div>
+      </div>
+      <div class="card col" style="gap:8px">
+        <label for="ims-model">图片主模型</label>
+        <select id="ims-model"></select>
+        <label for="ims-size">分辨率</label>
+        <select id="ims-size">${sizePresets.map(([v, l]) => `<option value="${v}">${escHtml(l)}</option>`).join('')}</select>
+        <div id="ims-custom-wrap" style="display:none"><label for="ims-custom">自定义 WxH（宽高为 32 的倍数）</label><input type="text" id="ims-custom" value="1024x1024" placeholder="1024x1024"></div>
+        <label for="ims-seed">Seed（-1 随机）</label>
+        <input type="number" id="ims-seed" value="-1">
+        <div class="muted" style="line-height:1.5">H3-Image 官方采样固定为 euler / 6 步 / CFG 1 / LoRAs none。高分辨率（尤其 16MP）在 16GB 显存上可能很慢或失败。</div>
+        <button type="button" class="btn ok" id="ims-go">🖼 生成图片</button>
+        <div class="muted" id="ims-status"></div>
+      </div>
+    </div>
+  </div>`);
+  openModal(box);
+  const promptTa = box.querySelector('#ims-prompt');
+  const modelSel = box.querySelector('#ims-model');
+  const sizeSel = box.querySelector('#ims-size');
+  const customWrap = box.querySelector('#ims-custom-wrap');
+  const customIn = box.querySelector('#ims-custom');
+  const seedIn = box.querySelector('#ims-seed');
+  const refsWrap = box.querySelector('#ims-refs');
+  const refTitle = box.querySelector('#ims-ref-title');
+  const fileInput = box.querySelector('#ims-file');
+  const gallery = box.querySelector('#ims-gallery');
+  const status = box.querySelector('#ims-status');
+  const goBtn = box.querySelector('#ims-go');
+  const state = { refs: [], items: [], pollToken: 0 };
+  modelSel.innerHTML = imageModels.length
+    ? imageModels.map(f => `<option value="${escHtml(f.path)}">${f.bundled ? '📦 ' : ''}${escHtml(f.name)}</option>`).join('')
+    : '<option value="">未找到 H3-Image 模型</option>';
+  if (!imageModels.length) {
+    goBtn.disabled = true;
+    status.textContent = '未找到 H3-Image 模型（需要 minimax_h3_image_*.safetensors）';
+  }
+  const renderRefs = () => {
+    refTitle.textContent = `参考图（${state.refs.length}/9）`;
+    refsWrap.innerHTML = state.refs.length ? state.refs.map((r, i) => `<div class="ref-chip" data-ims-rm="${i}" title="${escHtml(r.path || '')}">
+      <img src="${escHtml(r.url || mediaUrl(r.path))}" alt="">
+      <span class="muted" data-ims-insert="${i}" style="cursor:pointer" title="点击插入提示词">&lt;Picture ${i + 1}&gt;</span>
+      <span class="rm">✕</span>
+    </div>`).join('') : '<span class="muted">还没有参考图（纯文生图）</span>';
+  };
+  const insertRefTag = (i) => {
+    const tag = `<Picture ${i + 1}>`;
+    const s = promptTa.selectionStart ?? promptTa.value.length;
+    const e = promptTa.selectionEnd ?? s;
+    promptTa.value = promptTa.value.slice(0, s) + tag + promptTa.value.slice(e);
+    promptTa.focus();
+    promptTa.selectionStart = promptTa.selectionEnd = s + tag.length;
+  };
+  const loadImages = async () => {
+    gallery.innerHTML = '<span class="muted">读取中…</span>';
+    let data = { items: [] };
+    try { data = await api.images(pid); }
+    catch (e) { gallery.innerHTML = `<span class="muted">读取失败：${escHtml(e.message)}</span>`; return; }
+    state.items = data.items || [];
+    if (!state.items.length) {
+      gallery.innerHTML = '<span class="muted">还没有图片。生成一张后会自动出现在这里。</span>';
+      return;
+    }
+    gallery.innerHTML = state.items.map((item, i) => `<div class="card col" style="padding:6px;gap:4px">
+      <a href="${escHtml(item.url)}" target="_blank" rel="noopener" title="打开原图"><img src="${escHtml(item.url)}" alt="" loading="lazy" style="width:100%;height:108px;object-fit:cover;border-radius:6px;background:#0d141f"></a>
+      <div class="muted" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${escHtml(item.title || item.name)}">${escHtml(item.title || item.name)}</div>
+      <div class="row" style="gap:4px;flex-wrap:wrap">
+        <button type="button" class="btn small ghost" data-ims-use="${i}">设为参考</button>
+        <a class="btn small ghost" href="${escHtml(item.url)}" target="_blank" rel="noopener">查看原图</a>
+      </div>
+    </div>`).join('');
+  };
+  refsWrap.onclick = (ev) => {
+    const ins = ev.target.closest('[data-ims-insert]');
+    if (ins) { insertRefTag(Number(ins.dataset.imsInsert)); return; }
+    const chip = ev.target.closest('[data-ims-rm]');
+    if (!chip) return;
+    state.refs.splice(Number(chip.dataset.imsRm), 1);
+    renderRefs();
+  };
+  box.querySelector('#ims-add-ref').onclick = () => fileInput.click();
+  fileInput.onchange = async () => {
+    const files = Array.from(fileInput.files || []);
+    for (const f of files) {
+      if (state.refs.length >= 9) { toast('参考图最多 9 张', 'warn'); break; }
+      status.textContent = `上传 ${f.name}…`;
+      try {
+        const up = await api.upload(f, pid, 'ref');
+        state.refs.push({ path: up.path, url: up.url || mediaUrl(up.path), name: f.name });
+        renderRefs();
+      } catch (e) {
+        toast(`上传失败：${e.message}`, 'err', 6000);
+        break;
+      }
+    }
+    fileInput.value = '';
+    status.textContent = '';
+  };
+  sizeSel.onchange = () => { customWrap.style.display = sizeSel.value === 'custom' ? '' : 'none'; };
+  box.querySelector('#ims-close').onclick = closeModal;
+  box.querySelector('#ims-refresh').onclick = loadImages;
+  box.querySelector('#ims-folder').onclick = async () => {
+    try { await api.openProjectFolder(pid, 'images'); }
+    catch (e) { toast(`打开文件夹失败：${e.message}`, 'err', 5000); }
+  };
+  gallery.onclick = (ev) => {
+    const btn = ev.target.closest('button[data-ims-use]');
+    if (!btn || !gallery.contains(btn)) return;
+    const item = state.items[Number(btn.dataset.imsUse)];
+    if (!item) return;
+    if (state.refs.length >= 9) { toast('参考图最多 9 张', 'warn'); return; }
+    if (state.refs.some(r => r.path === item.path)) { toast('这张图片已经在参考图里了', 'warn'); return; }
+    state.refs.push({ path: item.path, url: item.url, name: item.name });
+    renderRefs();
+    toast('已设为参考图，可在左侧继续编辑或直接生成', 'ok', 2800);
+  };
+  goBtn.onclick = async () => {
+    const prompt = promptTa.value.trim();
+    if (!prompt) { status.textContent = '请先写提示词'; toast('请先写提示词', 'warn'); return; }
+    const modelPath = modelSel.value;
+    if (!modelPath) { status.textContent = '没有可用的 H3-Image 模型'; return; }
+    const size = sizeSel.value === 'custom' ? customIn.value.trim() : sizeSel.value;
+    const mm = /^(\d+)\s*[xX]\s*(\d+)$/.exec(size);
+    if (!mm) { status.textContent = '分辨率格式应为 WxH，例如 1024x1024'; return; }
+    const w = Number(mm[1]), h = Number(mm[2]);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 32 || h < 32 || w % 32 !== 0 || h % 32 !== 0) {
+      status.textContent = '分辨率宽高需要是 32 的正整数倍';
+      return;
+    }
+    const seed = parseInt(seedIn.value, 10);
+    const params = {
+      prompt, size: `${w}x${h}`, seed: Number.isFinite(seed) ? seed : -1,
+      checkpoint_path: modelPath, project_id: pid,
+    };
+    if (state.refs.length) params.refs = state.refs.map(r => ({ path: r.path }));
+    goBtn.disabled = true;
+    status.textContent = '提交中…';
+    try {
+      const j = await api.createJob({ type: 'image', title: `🖼 H3 图片 · ${prompt.slice(0, 24)}`, params });
+      jobs = await api.jobs().catch(() => jobs);
+      status.textContent = `已入队 ${j.id}；正在切换到 H3-Image 并生成…`;
+      toast(`🖼 已加入队列：${j.id} — 点顶栏「队列」查看进度`, 'ok', 6000);
+      const myToken = ++state.pollToken;
+      const jid = j.id;
+      (async () => {
+        while (myToken === state.pollToken && document.body.contains(box)) {
+          await new Promise(resolve => setTimeout(resolve, 1800));
+          if (myToken !== state.pollToken || !document.body.contains(box)) return;
+          let job;
+          try { job = await api.getJob(jid); } catch { return; }
+          status.textContent = `任务 ${jid} · ${job.status}${job.stage ? ' · ' + job.stage : ''}`;
+          if (job.status === 'done') {
+            status.textContent = `完成：${job.title || jid}`;
+            await loadImages();
+            return;
+          }
+          if (job.status === 'failed' || job.status === 'cancelled') {
+            status.textContent = `任务${job.status}${job.error ? '：' + String(job.error).slice(0, 300) : ''}`;
+            return;
+          }
+        }
+      })();
+    } catch (e) {
+      status.textContent = `提交失败：${e.message}`;
+      toast(`图片提交失败：${e.message}`, 'err', 7000);
+    } finally {
+      goBtn.disabled = !imageModels.length;
+    }
+  };
+  renderRefs();
+  await loadImages();
+}
+
+async function openIdeogramStudio() {
+  if (!pid) {
+    toast('请先进入一个项目，再使用 Ideogram 4.6', 'warn');
+    return;
+  }
+  let modelsData = null;
+  try { modelsData = await api.getModels(); }
+  catch (e) { modelsData = models || null; }
+  const ideo = modelsData?.ideogram || {
+    ready: false, checkpoint: null, text_encoder: null, vae: null,
+    sources: [], missing: ['无法读取模型扫描结果'],
+  };
+  const compDefs = [
+    ['checkpoint', 'DiT 主模型', 'diffusion_models/ideogram_4.6_int8_convrot.safetensors'],
+    ['text_encoder', '文本编码器', 'text_encoders/qwen3vl_8b_int8_convrot.safetensors'],
+    ['vae', 'VAE', 'vae/flux2-vae.safetensors'],
+  ];
+  const sizePresets = [
+    ['1024x1024', '1024×1024 · 1:1'],
+    ['1024x1280', '1024×1280 · 4:5'],
+    ['1280x1024', '1280×1024 · 5:4'],
+    ['832x1216', '832×1216 · 2:3'],
+    ['1216x832', '1216×832 · 3:2'],
+    ['1024x1536', '1024×1536 · 2:3'],
+    ['1536x1024', '1536×1024 · 3:2'],
+    ['2048x2048', '2048×2048 · 1:1'],
+    ['auto', '跟随参考图自动尺寸（编辑推荐；无参考图时为 1024×1024）'],
+    ['custom', '自定义 WxH…'],
+  ];
+  const rows = compDefs.map(([key, label, hint]) => {
+    const c = ideo?.[key];
+    return `<div class="card col" data-ids-comp="${key}" data-ids-ready="${c ? 'true' : 'false'}"
+      style="padding:8px;gap:3px;border:1px solid ${c ? 'rgba(74,222,128,.35)' : 'rgba(248,113,113,.5)'}">
+      <div class="row" style="align-items:center;gap:6px">
+        <b class="grow">${label}</b>
+        <span class="muted" style="color:${c ? '#86efac' : '#fca5a5'}">${c ? '✓ 已找到' : '✕ 缺失'}</span>
+      </div>
+      ${c
+        ? `<div style="font-size:12px;word-break:break-all">${escHtml(c.name)}</div>
+           <div class="muted" style="font-size:11px;line-height:1.45">来源：${escHtml(c.source_label || c.source || '')}<br>${escHtml(c.path || '')}</div>`
+        : `<div class="muted" style="font-size:11px;line-height:1.45">需要：<br>${escHtml(hint)}</div>`}
+    </div>`;
+  }).join('');
+  const sources = (ideo.sources || []).map(s => `${s.label}（${s.path}）`);
+  const orderText = sources.length ? sources.join(' → ') : '未找到可用的模型目录';
+  const missingText = (ideo.missing || []).join('；') || '未知组件';
+
+  const box = el(`<div class="col" style="gap:10px;width:min(1160px,97vw);max-height:93vh;overflow:auto">
+    <div class="row" style="align-items:center;gap:8px">
+      <h3 class="grow" style="margin:0">🎨 Ideogram 4.6（Tela · 文生图 / 多参考图编辑）</h3>
+      <button type="button" class="btn small ghost" id="ids-rescan">重新扫描</button>
+      <button type="button" class="btn small ghost" id="ids-close">关闭</button>
+    </div>
+    <div class="muted" style="line-height:1.6">固定使用 INT8 DiT + Qwen3-VL-8B 文本编码器 + Flux.2 VAE，12 步 euler、CFG-free。Ccc 按「设置里关联的 ComfyUI 模型目录 → 项目 models」查找，缺失时不会提交任务。生成结果保存到本项目 <code>images/</code>。</div>
+    <div class="card col" style="gap:7px">
+      <div class="row" style="align-items:center;gap:8px">
+        <b class="grow">模型状态</b>
+        <span class="muted">查找顺序：ComfyUI 优先 → 项目 models 回退</span>
+      </div>
+      <div id="ids-source-order" class="muted" style="line-height:1.5;word-break:break-all">实际查找：${escHtml(orderText)}</div>
+      <div id="ids-components" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">${rows}</div>
+      <div id="ids-model-note" style="line-height:1.55;font-size:12px"></div>
+    </div>
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:12px;align-items:start">
+      <div class="col" style="gap:10px">
+        <div class="card col" style="gap:6px">
+          <label for="ids-prompt">提示词</label>
+          <textarea id="ids-prompt" style="min-height:150px" placeholder="描述想要的画面或编辑要求：主体、构图、风格、光影…&#10;多参考图时可用 the first image / the second image 指代对应参考图"></textarea>
+          <div class="muted">Ideogram 是 CFG-free 模型，不需要负面提示词；参考图按上传顺序编号，第一张通常作为主体/构图参考。</div>
+        </div>
+        <div class="card col" style="gap:6px">
+          <b id="ids-ref-title">参考图（0/3）</b>
+          <div id="ids-refs" class="row" style="flex-wrap:wrap;gap:6px"></div>
+          <div class="row"><button type="button" class="btn small ghost" id="ids-add-ref">＋ 上传参考图</button><input type="file" id="ids-file" accept="image/*" multiple style="display:none"></div>
+          <div class="muted">建议 1–3 张；第一张是编辑主体，第二/三张可作服装、道具或场景参考。留空则为纯文生图。</div>
+        </div>
+        <div class="card col" style="gap:8px">
+          <div class="row" style="gap:8px;align-items:center">
+            <b class="grow">项目图片</b>
+            <button type="button" class="btn small ghost" id="ids-refresh">刷新</button>
+            <button type="button" class="btn small ghost" id="ids-folder">打开文件夹</button>
+          </div>
+          <div id="ids-gallery" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px"><span class="muted">读取中…</span></div>
+        </div>
+      </div>
+      <div class="card col" style="gap:8px">
+        <label for="ids-size">分辨率</label>
+        <select id="ids-size">${sizePresets.map(([v, l]) => `<option value="${v}">${escHtml(l)}</option>`).join('')}</select>
+        <div id="ids-custom-wrap" style="display:none"><label for="ids-custom">自定义 WxH（宽高为 32 的倍数，256–4096）</label><input type="text" id="ids-custom" value="1024x1024" placeholder="1024x1024"></div>
+        <label for="ids-seed">Seed（-1 随机）</label>
+        <input type="number" id="ids-seed" value="-1">
+        <label class="row" style="gap:7px;align-items:flex-start;font-weight:normal">
+          <input type="checkbox" id="ids-snapback" checked style="margin-top:3px">
+          <span>锁定参考图背景（<code>--snapback on</code>）<br><span class="muted" style="font-size:11px">局部修改推荐开启；整图换背景、昼夜重打光或风格重绘可关闭。</span></span>
+        </label>
+        <div class="muted" style="line-height:1.5">选择「跟随参考图自动尺寸」时，输出会匹配第一张参考图，这是 snapback 像素级保留背景的前提。显式尺寸请使用 32 的倍数。</div>
+        <button type="button" class="btn ok" id="ids-go">🎨 生成 Ideogram 图片</button>
+        <div class="muted" id="ids-status"></div>
+      </div>
+    </div>
+  </div>`);
+  openModal(box);
+  const promptTa = box.querySelector('#ids-prompt');
+  const sizeSel = box.querySelector('#ids-size');
+  const customWrap = box.querySelector('#ids-custom-wrap');
+  const customIn = box.querySelector('#ids-custom');
+  const seedIn = box.querySelector('#ids-seed');
+  const snapIn = box.querySelector('#ids-snapback');
+  const refsWrap = box.querySelector('#ids-refs');
+  const refTitle = box.querySelector('#ids-ref-title');
+  const fileInput = box.querySelector('#ids-file');
+  const gallery = box.querySelector('#ids-gallery');
+  const status = box.querySelector('#ids-status');
+  const goBtn = box.querySelector('#ids-go');
+  const modelNote = box.querySelector('#ids-model-note');
+  const state = { refs: [], items: [], pollToken: 0, sizeTouched: false };
+  const ready = !!ideo.ready;
+  if (ready) {
+    modelNote.style.color = '#86efac';
+    modelNote.textContent = '✓ DiT、文本编码器、VAE 均已找到，可以生成。';
+  } else {
+    modelNote.style.color = '#fca5a5';
+    modelNote.innerHTML = `<b>暂不可生成，缺少：</b>${escHtml(missingText)}<br>`
+      + '请将缺失文件放入上面任一模型目录的对应子目录（diffusion_models / text_encoders / vae），然后点「重新扫描」。';
+    goBtn.disabled = true;
+    status.textContent = '模型不完整，补全后重新扫描即可。';
+  }
+  const renderRefs = () => {
+    refTitle.textContent = `参考图（${state.refs.length}/3）`;
+    refsWrap.innerHTML = state.refs.length ? state.refs.map((r, i) => `<div class="ref-chip" data-ids-rm="${i}" title="${escHtml(r.path || '')}">
+      <img src="${escHtml(r.url || mediaUrl(r.path))}" alt="">
+      <span class="muted">参考 ${i + 1}</span>
+      <span class="rm">✕</span>
+    </div>`).join('') : '<span class="muted">还没有参考图（纯文生图）</span>';
+  };
+  const loadImages = async () => {
+    gallery.innerHTML = '<span class="muted">读取中…</span>';
+    let data = { items: [] };
+    try { data = await api.images(pid); }
+    catch (e) { gallery.innerHTML = `<span class="muted">读取失败：${escHtml(e.message)}</span>`; return; }
+    state.items = data.items || [];
+    if (!state.items.length) {
+      gallery.innerHTML = '<span class="muted">还没有图片。生成一张后会自动出现在这里。</span>';
+      return;
+    }
+    gallery.innerHTML = state.items.map((item, i) => `<div class="card col" style="padding:6px;gap:4px">
+      <a href="${escHtml(item.url)}" target="_blank" rel="noopener" title="打开原图"><img src="${escHtml(item.url)}" alt="" loading="lazy" style="width:100%;height:108px;object-fit:cover;border-radius:6px;background:#0d141f"></a>
+      <div class="muted" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${escHtml(item.title || item.name)}">${escHtml(item.title || item.name)}</div>
+      <div class="row" style="gap:4px;flex-wrap:wrap">
+        <button type="button" class="btn small ghost" data-ids-use="${i}">设为参考</button>
+        <a class="btn small ghost" href="${escHtml(item.url)}" target="_blank" rel="noopener">查看原图</a>
+      </div>
+    </div>`).join('');
+  };
+  refsWrap.onclick = (ev) => {
+    const chip = ev.target.closest('[data-ids-rm]');
+    if (!chip) return;
+    state.refs.splice(Number(chip.dataset.idsRm), 1);
+    renderRefs();
+  };
+  box.querySelector('#ids-add-ref').onclick = () => fileInput.click();
+  fileInput.onchange = async () => {
+    const files = Array.from(fileInput.files || []);
+    for (const f of files) {
+      if (state.refs.length >= 3) { toast('参考图最多 3 张', 'warn'); break; }
+      status.textContent = `上传 ${f.name}…`;
+      try {
+        const up = await api.upload(f, pid, 'ref');
+        state.refs.push({ path: up.path, url: up.url || mediaUrl(up.path), name: f.name });
+        renderRefs();
+        if (!state.sizeTouched) sizeSel.value = 'auto';
+        customWrap.style.display = 'none';
+      } catch (e) {
+        toast(`上传失败：${e.message}`, 'err', 6000);
+        break;
+      }
+    }
+    fileInput.value = '';
+    status.textContent = '';
+  };
+  sizeSel.onchange = () => {
+    state.sizeTouched = true;
+    customWrap.style.display = sizeSel.value === 'custom' ? '' : 'none';
+  };
+  box.querySelector('#ids-close').onclick = closeModal;
+  box.querySelector('#ids-rescan').onclick = async () => {
+    closeModal();
+    await openIdeogramStudio();
+  };
+  box.querySelector('#ids-refresh').onclick = loadImages;
+  box.querySelector('#ids-folder').onclick = async () => {
+    try { await api.openProjectFolder(pid, 'images'); }
+    catch (e) { toast(`打开文件夹失败：${e.message}`, 'err', 5000); }
+  };
+  gallery.onclick = (ev) => {
+    const btn = ev.target.closest('button[data-ids-use]');
+    if (!btn || !gallery.contains(btn)) return;
+    const item = state.items[Number(btn.dataset.idsUse)];
+    if (!item) return;
+    if (state.refs.length >= 3) { toast('参考图最多 3 张', 'warn'); return; }
+    if (state.refs.some(r => r.path === item.path)) { toast('这张图片已经在参考图里了', 'warn'); return; }
+    state.refs.push({ path: item.path, url: item.url, name: item.name });
+    renderRefs();
+    if (!state.sizeTouched) sizeSel.value = 'auto';
+    customWrap.style.display = 'none';
+    toast('已设为参考图，可在左侧继续编辑或直接生成', 'ok', 2800);
+  };
+  goBtn.onclick = async () => {
+    if (!ready) { status.textContent = `缺少模型：${missingText}`; return; }
+    const prompt = promptTa.value.trim();
+    if (!prompt) { status.textContent = '请先写提示词'; toast('请先写提示词', 'warn'); return; }
+    let size = sizeSel.value === 'custom' ? customIn.value.trim() : sizeSel.value;
+    if (size !== 'auto') {
+      const mm = /^(\d+)\s*[xX]\s*(\d+)$/.exec(size);
+      if (!mm) { status.textContent = '分辨率格式应为 WxH，例如 1024x1024'; return; }
+      const w = Number(mm[1]), h = Number(mm[2]);
+      if (!Number.isFinite(w) || !Number.isFinite(h) || w < 256 || h < 256
+          || w > 4096 || h > 4096 || w % 32 !== 0 || h % 32 !== 0) {
+        status.textContent = 'Ideogram 分辨率宽高需为 256–4096，且是 32 的正整数倍';
+        return;
+      }
+      size = `${w}x${h}`;
+    }
+    const seed = parseInt(seedIn.value, 10);
+    const params = {
+      prompt, size, seed: Number.isFinite(seed) ? seed : -1,
+      image_family: 'ideogram', project_id: pid,
+      snapback: snapIn.checked ? 'on' : 'off',
+    };
+    if (state.refs.length) params.refs = state.refs.map(r => ({ path: r.path }));
+    goBtn.disabled = true;
+    status.textContent = '提交中…';
+    try {
+      const j = await api.createJob({
+        type: 'image', title: `🎨 Ideogram 4.6 · ${prompt.slice(0, 24)}`, params,
+      });
+      jobs = await api.jobs().catch(() => jobs);
+      status.textContent = `已入队 ${j.id}；正在切换到 Ideogram 4.6 并生成…`;
+      toast(`🎨 已加入队列：${j.id} — 点顶栏「队列」查看进度`, 'ok', 6000);
+      const myToken = ++state.pollToken;
+      const jid = j.id;
+      (async () => {
+        while (myToken === state.pollToken && document.body.contains(box)) {
+          await new Promise(resolve => setTimeout(resolve, 1800));
+          if (myToken !== state.pollToken || !document.body.contains(box)) return;
+          let job;
+          try { job = await api.getJob(jid); } catch { return; }
+          status.textContent = `任务 ${jid} · ${job.status}${job.stage ? ' · ' + job.stage : ''}`;
+          if (job.status === 'done') {
+            status.textContent = `完成：${job.title || jid}`;
+            await loadImages();
+            return;
+          }
+          if (job.status === 'failed' || job.status === 'cancelled') {
+            status.textContent = `任务${job.status}${job.error ? '：' + String(job.error).slice(0, 600) : ''}`;
+            return;
+          }
+        }
+      })();
+    } catch (e) {
+      status.textContent = `提交失败：${e.message}`;
+      toast(`Ideogram 提交失败：${e.message}`, 'err', 7000);
+    } finally {
+      goBtn.disabled = !ready;
+    }
+  };
+  renderRefs();
+  await loadImages();
+}
+
 function _rvPreviewDims(info, mp) {
   const w0 = Math.max(1, Number(info.width) || 0);
   const h0 = Math.max(1, Number(info.height) || 0);
@@ -2990,6 +5901,12 @@ function refVideoSettings(r, onDone) {
           <input id="rs-audio" type="checkbox" ${includeAudioDefault ? 'checked' : ''} ${info.has_audio ? '' : 'disabled'}>
           <span>是否参考视频音频${info.has_audio ? '' : '（原片无音轨）'}</span></label>
       </div>
+      <div class="grid2" style="margin-top:8px">
+        <label class="rv-audio-opt" for="rs-prompt-only" title="Tela 的 :prompt：把视频只送给 Qwen3-VL 文本编码器，不进入 VAE/DiT 视觉参考；Remake 不支持 :prompt。">
+          <input id="rs-prompt-only" type="checkbox" ${r.prompt_only ? 'checked' : ''}>
+          <span>仅用于提示词编码（:prompt）</span></label>
+        <div><label for="rs-scope">作用窗口 :w（如 0-2 或 0,2；留空=全部窗口）</label><input id="rs-scope" type="text" value="${escHtml(r.scope_windows || '')}" placeholder="0-2"></div>
+      </div>
       <div class="rv-note">拖动两个滑块快速框选，或直接输入起始/结束秒；预览会跳到所选范围并播放。正式生成时只使用这里的裁剪段与该分辨率上限，不使用原片的完整时长和原始分辨率。取消勾选「是否参考视频音频」后，会在生成前剥离参考视频的音轨，只参考画面。</div>
       <div class="row rv-foot"><span class="muted grow" id="rs-msg"></span><button class="btn ok" id="rs-apply" type="button">应用</button></div>`;
 
@@ -3000,6 +5917,8 @@ function refVideoSettings(r, onDone) {
     const endIn = modal.querySelector('#rs-end');
     const fpsIn = modal.querySelector('#rs-fps');
     const audioOpt = modal.querySelector('#rs-audio');
+    const promptOnlyOpt = modal.querySelector('#rs-prompt-only');
+    const scopeIn = modal.querySelector('#rs-scope');
     const range = modal.querySelector('#rs-range');
     const fill = modal.querySelector('#rs-fill');
     const hs = modal.querySelector('#rs-hs');
@@ -3180,6 +6099,8 @@ function refVideoSettings(r, onDone) {
         r.fps = fpsValue;
         r.mp = mpValue;
         r.include_audio = includeAudio;
+        r.prompt_only = !!promptOnlyOpt.checked;
+        r.scope_windows = scopeIn.value.trim() || null;
         saveProject({ settings: st() });
         video.pause();
         closeModal();
@@ -3208,6 +6129,12 @@ function refSettings(r, kind, onDone) {
     mp.querySelector('select').onchange = (e) => { r.mp = e.target.value; };
     col.appendChild(mp);
   }
+  if (kind === 'image') {
+    const po = el(`<label class="adv-check" style="margin-top:2px"><input type="checkbox" id="rs-prompt-only" ${r.prompt_only ? 'checked' : ''}> <span>仅用于提示词编码（:prompt，不进入 VAE/DiT 视觉参考）</span></label>`);
+    po.title = 'Tela 的 :prompt：把这张图只送给 Qwen3-VL 文本编码器，不占用视觉参考/VAE；Remake 不支持 :prompt。';
+    col.appendChild(po);
+    col.appendChild(el(`<div><label>作用窗口 :w（如 0-2 或 0,2；留空=全部窗口）</label><input id="rs-scope" type="text" value="${escHtml(r.scope_windows || '')}" placeholder="0-2"></div>`));
+  }
   if (kind !== 'image') {
     col.appendChild(el(`<div class="grid2">
       <div><label>起始秒</label><input type="number" step="0.1" min="0" id="rs-start" value="${r.trim_start ?? ''}"></div>
@@ -3219,6 +6146,10 @@ function refSettings(r, kind, onDone) {
     const start = box.querySelector('#rs-start')?.value;
     const end = box.querySelector('#rs-end')?.value;
     const fps = box.querySelector('#rs-fps')?.value;
+    if (kind === 'image') {
+      r.prompt_only = !!box.querySelector('#rs-prompt-only')?.checked;
+      r.scope_windows = box.querySelector('#rs-scope')?.value.trim() || null;
+    }
     r.trim_start = start ? Math.max(0, parseFloat(start)) : null;
     r.trim_end = end ? parseFloat(end) : null;
     if (kind === 'video') r.fps = fps ? parseFloat(fps) : null;
@@ -3231,6 +6162,7 @@ function refSettings(r, kind, onDone) {
         r.prep_path = up.path; r.prep_url = up.url;
       } catch (e) { box.querySelector('#rs-msg').textContent = `失败: ${e.message}`; return; }
     } else { r.prep_path = null; r.prep_url = null; }
+    saveProject({ settings: st() });
     closeModal(); onDone?.();
   };
   openModal(box);
@@ -3325,6 +6257,52 @@ function _placeJobTip() {
   _jobTipBox.style.top = `${Math.max(8, Math.min(top, innerHeight - h - 8))}px`;
 }
 
+function _latentUpscalerInfo(p) {
+  const spec = String(p?.latent_upscaler || '').trim();
+  if (!spec || /^off(?::|$)/i.test(spec)) return null;
+  const nearest32 = (v) => {
+    const q = v / 32;
+    const lo = Math.floor(q);
+    const frac = q - lo;
+    const n = frac < 0.5 ? lo : (frac > 0.5 ? lo + 1 : (lo % 2 === 0 ? lo : lo + 1));
+    return Math.max(32, n * 32);
+  };
+  const sizeM = /^(\d+)x(\d+)$/i.exec(String(p?.size || '').trim());
+  const baseName = spec.split(':')[0].trim().toLowerCase();
+  const same = baseName === 'none' || baseName === 'same_size';
+  const targetM = /(?:^|:)size=(\d+)x(\d+)(?=:|$)/i.exec(spec);
+  const scaleM = /(?:^|:)x(\d+(?:\.\d+)?)(?=:|$)/i.exec(spec);
+  const splitM = /(?:^|:)(\d+)\s*\+\s*(\d+)(?=:|$)/.exec(spec);
+  let mode = 'upscale_only';
+  if (same) mode = 'same_size';
+  else if (splitM) mode = 'split';
+  else if (/(?:^|:)(?:denoise|steps)=/.test(spec)) mode = 'refine';
+  const modeLabel = ({ refine: '放大+精修', split: '两阶段拆分', upscale_only: '只放大', same_size: '同尺寸精修' })[mode] || mode;
+  let out = null;
+  let note = '';
+  if (same) {
+    if (sizeM) out = [Number(sizeM[1]), Number(sizeM[2])];
+    note = '同尺寸精修';
+  } else if (targetM) {
+    out = [Number(targetM[1]), Number(targetM[2])];
+    note = '目标尺寸';
+  } else if (scaleM) {
+    const factor = Number(scaleM[1]);
+    if (sizeM && Number.isFinite(factor) && factor > 0) {
+      out = [nearest32(Number(sizeM[1]) * factor), nearest32(Number(sizeM[2]) * factor)];
+    }
+    note = `×${Number.isInteger(factor) ? factor : factor.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}`;
+  } else {
+    if (sizeM) out = [nearest32(Number(sizeM[1]) * 2), nearest32(Number(sizeM[2]) * 2)];
+    note = '默认 2×';
+  }
+  const baseLabel = sizeM ? `${Number(sizeM[1])}×${Number(sizeM[2])}` : '';
+  return {
+    spec, mode, modeLabel, out, baseLabel,
+    outputLabel: out ? `${out[0]}×${out[1]}（${note}）` : note,
+  };
+}
+
 function _jobParamTip(j) {
   if (!j || j.type !== 'render') return '';
   const p = j.params || {}, gm = p.generation_meta || {};
@@ -3343,16 +6321,60 @@ function _jobParamTip(j) {
   if (gm.scheduler) scheduler += ` · Shift ${gm.scheduler}`;
   const steps = p.steps ?? (p.knots ? String(p.knots).split(',').length - 1 : '未记录');
   const row = (k, v) => `<div class="job-tip-row"><span class="job-tip-k">${k}</span><span class="job-tip-v">${escHtml(v)}</span></div>`;
+  const latent = _latentUpscalerInfo(p);
+  const resolutionRows = latent
+    ? row('基础分辨率', latent.baseLabel || '未记录') +
+      row('二采后输出', latent.outputLabel)
+    : row('分辨率', size ? size.replace(/x/i, '×') : '未记录');
   return `<div class="tip-title">已提交生成参数</div><div class="job-tip-grid">
-    ${row('分辨率', size ? size.replace(/x/i, '×') : '未记录')}
+    ${resolutionRows}
     ${row('时长', duration)}
     ${row('画面比例', ratio)}
     ${row('模型', model)}
+    ${row('LoRA', _jobLoraSummary(j))}
     ${row('采样器', sampler)}
     ${row('调度器', scheduler)}
     ${row('步数', String(steps))}
     ${isCustom && p.knots ? `<div class="job-tip-row job-tip-sig"><span class="job-tip-k">自定义 sigmas</span><code class="job-tip-v">${escHtml(p.knots)}</code></div>` : ''}
   </div>`;
+}
+
+function _jobLoraSummary(j) {
+  const p = j?.params || {}, gm = p.generation_meta || {};
+  const parts = [];
+  const add = (path, strength, mode, label) => {
+    if (!path) return;
+    let s = `${_fileNameOf(path)} × ${strength ?? 1}`;
+    if (mode) s += `（${mode}）`;
+    if (label) s += ` · ${label}`;
+    parts.push(s);
+  };
+  const specialOnly = !!(
+    p.anyflow2 || p.pih3_dwd || p.fasth3_omni || p.refvsr_adapter || p.remake
+  );
+  if (!specialOnly) {
+    add(gm.accel_lora?.path, gm.accel_lora?.strength ?? 1,
+      gm.accel_lora?.mode || 'branch', '加速');
+    for (const l of (Array.isArray(gm.other_loras) ? gm.other_loras : [])) {
+      add(l?.path, l?.strength ?? 1, l?.mode || 'branch', '');
+    }
+  }
+  if (p.anyflow2_adapter && p.anyflow2) {
+    add(p.anyflow2_adapter, 1, 'fold', 'AnyFlow 2.0');
+  }
+  if (p.pih3_dwd_adapter && p.pih3_dwd) {
+    add(p.pih3_dwd_adapter, 1, '', 'pi-H3 DWD 适配器');
+  }
+  if (p.refvsr_adapter) {
+    add(p.refvsr_adapter, 1, '', 'TaoMate-RefVSR adapter');
+  }
+  if (!specialOnly) {
+    const rt = String(p.ref_tokens || '').trim().toLowerCase();
+    if (rt === 'codec' || rt.startsWith('codec:')) {
+      parts.push('codecopsd_minimax_h3_ref2va.safetensors × 1.0（ref）· CodecOPSD');
+    }
+  }
+  return parts.length ? parts.join('；') : '无 LoRA';
 }
 
 function _showJobTip(anchor, job) {
@@ -3370,13 +6392,29 @@ function _showJobTip(anchor, job) {
   _placeJobTip();
 }
 
+async function _openQueueVideoParams(job, path) {
+  const item = {
+    title: job.title || job.id,
+    name: _fileNameOf(path),
+    path,
+  };
+  const [info, size] = await Promise.all([
+    api.probeVideo(path).catch(() => null),
+    fetch(mediaUrl(path), { method: 'HEAD' })
+      .then(r => r.ok ? Number(r.headers.get('content-length') || 0) : 0)
+      .catch(() => 0),
+  ]);
+  if (size > 0) item.size = size;
+  _showWorkParams(item, job, info);
+}
+
 function renderQueuePanel(box) {
-  const pjJobs = jobs.filter(j => !pid || j.params?.project_id === pid);
+  const pjJobs = jobs.filter(j => !pid || j.params?.project_id === pid || j.type === 'quantize' || j.type === 'hessian');
   const shown = pjJobs.slice(0, 30);
   // 数据没变就跳过重建（轮询每 4 秒触发一次；面板开着时按钮会被换掉，
   // 用户正要点击时可能落空）
   const sig = JSON.stringify([queuePaused, queueAutoFree,
-    shown.map(j => [j.id, j.status, j.stage, j.progress])]);
+    shown.map(j => [j.id, j.status, j.stage, j.progress, j.title, j.error, j.output_path, j.ended_at])]);
   if (sig === _queueSig && box.children.length) return;
   if (_jobTipId && _jobTipAnchor && _jobTipAnchor.isConnected) return;
   _queueSig = sig;
@@ -3426,15 +6464,22 @@ function renderQueuePanel(box) {
   shown.forEach(j => {
     const dur = durTextLocal(j);
     const tipAttr = j.type === 'render' ? ` data-jobtip="${escHtml(j.id)}"` : '';
-    const row = el(`<div class="row card qjob"${tipAttr} style="margin-bottom:8px;padding:10px;gap:10px">
+    const out = String(j.output_path || '');
+    const videoOut = j.status === 'done' && /\.(mp4|mov|mkv|webm|m4v|avi|mts|m2ts)$/i.test(out)
+      ? out : '';
+    const title = escHtml(j.title || j.id);
+    const stage = escHtml(j.stage || '');
+    const errorText = j.error ? ' · ⚠ ' + escHtml(String(j.error).slice(0, 100)) : '';
+    const row = el(`<div class="row card qjob" data-jobid="${escHtml(j.id)}"${tipAttr} style="margin-bottom:8px;padding:10px;gap:10px">
       <span class="status-chip st-${j.status}">${{ queued: '等待中', running: '生成中', done: '完成', failed: '失败', cancelled: '已取消' }[j.status] || j.status}</span>
       <div class="grow" style="min-width:0">
-        <div style="font-size: calc(13px * var(--ui-scale, 1));overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${j.title || j.id}</div>
+        <div style="font-size: calc(13px * var(--ui-scale, 1));overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${title}</div>
         ${j.status === 'running' ? `<div class="progress" style="margin-top:4px"><div style="width:${Math.round((j.progress || 0) * 100)}%"></div></div>` : ''}
-        <div class="muted">${j.stage || ''}${j.error ? ' · ⚠ ' + j.error.slice(0, 100) : ''} ${dur ? '· ⏱ ' + dur : ''}</div>
+        <div class="muted">${stage}${errorText} ${dur ? '· ⏱ ' + dur : ''}</div>
       </div>
       ${['queued', 'running'].includes(j.status) ? '<button class="btn small warn jcancel">取消</button>' : ''}
       ${j.status === 'failed' ? '<button class="btn small retry">重试</button>' : ''}
+      ${videoOut ? '<button class="btn small ghost qparams" title="查看该视频的参数（模型 / 采样 / 提示词 / 种子 / 时长）" aria-label="查看作品参数">参数</button><button class="btn small ghost qplay" title="播放视频" aria-label="播放视频">▶</button><button class="btn small ghost qfolder" title="在资源管理器中打开并选中该视频" aria-label="打开所在文件夹并选中视频">📂</button>' : ''}
       ${['done', 'failed', 'cancelled'].includes(j.status) ? '<button class="btn small ghost danger jdel" title="删除记录">🗑</button>' : ''}
     </div>`);
     row.querySelector('.jcancel')?.addEventListener('click', async () => {
@@ -3446,6 +6491,20 @@ function renderQueuePanel(box) {
       jobs = await api.jobs().catch(() => []); renderQueuePanel(box);
     });
     row.querySelector('.jdel')?.addEventListener('click', () => confirmDeleteJob(j, box));
+    if (videoOut) {
+      row.querySelector('.qparams').onclick = (e) => {
+        e.stopPropagation();
+        _openQueueVideoParams(j, videoOut);
+      };
+      row.querySelector('.qplay').onclick = () => {
+        const item = { title: j.title || _fileNameOf(videoOut), path: videoOut };
+        _openLibraryVideoPreview(item, mediaUrl(videoOut), null, '✕ 关闭预览');
+      };
+      row.querySelector('.qfolder').onclick = async () => {
+        try { await api.openFolder(videoOut); }
+        catch (e) { toast(`打开文件夹失败：${e.message}`, 'err', 6000); }
+      };
+    }
     box.appendChild(row);
   });
   box.onmousemove = (e) => {
@@ -3480,10 +6539,23 @@ function confirmDeleteJob(j, box) {
     if (confirm(`删除记录「${j.title || j.id}」？`)) doDel(false);
     return;
   }
-  const box2 = el(`<div class="col"><h3>删除「${j.title || j.id}」</h3>
+  const hessian = j.type === 'hessian';
+  const guides = j.type === 'guides';
+  const guideCount = (j.outputs || []).length || j.batch_count || 0;
+  const keepLabel = hessian ? 'Hessian 校准目录'
+    : guides ? `${guideCount} 个批量视频`
+    : (String(j.output_path || '').toLowerCase().endsWith('.safetensors') ? ' latent 文件' : '视频文件');
+  const removeLabel = hessian
+    ? 'Hessian 校准目录'
+    : guides
+      ? `${guideCount} 个批量视频`
+    : (String(j.output_path || '').toLowerCase().endsWith('.safetensors')
+      ? (j.preview_path ? ' latent 文件与早停预览' : ' latent 文件')
+      : '视频文件');
+  const box2 = el(`<div class="col"><h3>删除「${escHtml(j.title || j.id)}」</h3>
     <div class="col" style="gap:8px;margin-top:10px">
-      <button class="btn ghost dm-rec">仅删除记录（保留视频文件）</button>
-      <button class="btn danger dm-both">删除记录并删除视频文件</button>
+      <button class="btn ghost dm-rec">仅删除记录（保留${keepLabel}）</button>
+      <button class="btn danger dm-both">删除记录并删除${removeLabel}</button>
       <button class="btn ghost dm-cancel">取消</button>
     </div></div>`);
   box2.querySelector('.dm-cancel').onclick = () => closeModal();
@@ -3759,6 +6831,7 @@ function _workJobForPath(allJobs, path) {
 function _workKindLabel(item, job) {
   if (job?.type === 'merge' || item?.kind === 'merged') return '合并成片';
   if (job?.type === 'upscale') return '超分结果';
+  if (job?.type === 'guides') return '批量 Guide 视频';
   return '生成视频';
 }
 function _schedPresetLabel(key) {
@@ -3789,11 +6862,11 @@ function _workParamsText(item, job, info) {
   lines.push(`类型：${_workKindLabel(item, job)}`);
   lines.push(`文件名：${item.name || _fileNameOf(item.path)}`);
   lines.push(`文件路径：${item.path}`);
-  lines.push(`文件大小：${_fmtBytes(item.size)}`);
+  lines.push(`文件大小：${item.size ? _fmtBytes(item.size) : '未知'}`);
   if (info) {
     lines.push(`视频时长：${_workSecondsLabel(info.duration)}（${Number(info.duration || 0).toFixed(3)} 秒）`);
     lines.push(`帧率：${(Number(info.fps) || 0).toFixed(2).replace(/\.00$/, '')} fps`);
-    lines.push(`分辨率：${info.width}×${info.height}`);
+    lines.push(`成片实际分辨率：${info.width}×${info.height}`);
     lines.push(`视频帧数：${info.frames ?? '—'}`);
     lines.push(`音频：${info.has_audio ? `有${info.audio_rate ? `（${info.audio_rate}Hz）` : ''}` : '无'}`);
   } else {
@@ -3858,15 +6931,23 @@ function _workParamsText(item, job, info) {
       else lines.push('Seed 实际：未记录（旧任务随机种子）');
       lines.push(`提交帧数：${p.frames ?? '未记录'}`);
       if (p.net_frames !== undefined) lines.push(`裁重叠前有效帧数：${p.net_frames}`);
-      lines.push(`输出分辨率：${p.size ?? '未记录'}`);
+      lines.push(`基础生成分辨率：${p.size ? String(p.size).replace(/x/i, '×') : '未记录'}`);
+      const latent = _latentUpscalerInfo(p);
+      if (latent) {
+        lines.push(`潜空间放大：${latent.modeLabel}`);
+        lines.push(`二采后输出：${latent.outputLabel}`);
+      }
       const ratio = gm.ratio || nearestRatioKey(p.size || `${info?.width || ''}x${info?.height || ''}`);
       lines.push(`画面比例：${ratio || '未记录'}${gm.ratio ? '' : '（按分辨率推断）'}`);
       lines.push(`音频模式：${p.audio ?? '未记录'}`);
       if (p.overlap_frames) lines.push(`无缝接力重叠：${p.overlap_frames} 帧`);
       if (p.extend) lines.push(`Extend：${Array.isArray(p.extend) ? p.extend.join(' ; ') : p.extend}`);
       lines.push('');
+      const shotCount = Array.isArray(p.shots) ? p.shots.length : 0;
       lines.push('【提示词】');
-      lines.push(p.prompt || '（空）');
+      lines.push(shotCount
+        ? `（多镜头任务，共 ${shotCount} 镜；逐镜提示词、帧数、Seed 和参考见下方 JSON 的 shots）`
+        : (p.prompt || '（空）'));
       lines.push('');
       lines.push('【负面提示词】');
       lines.push(p.prompt_neg || '（空）');
@@ -3885,9 +6966,18 @@ function _workParamsText(item, job, info) {
       } else {
         lines.push('（无）');
       }
+    } else if (job.type === 'merge') {
+      lines.push('【任务类型】合并成片');
+      lines.push('这是剪辑/合并任务，没有单独的模型、采样器和提示词；完整剪辑/合并参数见下方 JSON。');
+    } else if (job.type === 'upscale') {
+      lines.push('【任务类型】超分结果');
+      lines.push('这是超分任务，没有单独的主模型/采样提示词；超分引擎、模型与修饰符见下方 JSON。');
+    } else if (job.type === 'guides') {
+      lines.push('【任务类型】批量 Guide 视频');
+      lines.push('这是批量 Guide 渲染任务；逐 guide 的完整参数见下方 JSON。');
     } else {
       lines.push(`【任务类型】${_workKindLabel(item, job)}`);
-      lines.push('这是合并任务，没有单独的模型、采样器和提示词；完整剪辑/合并参数见下方 JSON。');
+      lines.push('完整任务参数见下方 JSON。');
     }
     lines.push('');
     lines.push('【完整任务参数 JSON】');
@@ -3958,7 +7048,7 @@ function _showWorkParams(item, job, info) {
   pre.focus();
 }
 
-function _openLibraryVideoPreview(item, url, sourceVideo) {
+function _openLibraryVideoPreview(item, url, sourceVideo, closeText = '✕ 返回作品库') {
   const prev = document.querySelector('.lib-viewer-overlay');
   if (prev) {
     if (typeof prev.__cccClose === 'function') prev.__cccClose();
@@ -3970,7 +7060,7 @@ function _openLibraryVideoPreview(item, url, sourceVideo) {
     <div class="lib-viewer">
       <div class="lib-viewer-head">
         <div class="lib-viewer-title" title="${escHtml(item?.path || title)}">${escHtml(title)}</div>
-        <button class="btn small ghost lib-viewer-close" type="button" title="关闭预览，返回作品库">✕ 返回作品库</button>
+        <button class="btn small ghost lib-viewer-close" type="button" title="关闭预览">${escHtml(closeText)}</button>
       </div>
       <div class="lib-viewer-stage">
         <video class="lib-viewer-video" src="${escHtml(url)}" preload="auto" playsinline tabindex="0"></video>
@@ -4527,7 +7617,8 @@ async function openUpscaleModal(initialSrc = '') {
     mBox.innerHTML = models.map(m => `<span class="up-mchip ${m.ready ? 'ok' : 'missing'}"
       title="${escHtml(m.ready ? `${m.model_file} · ${m.model_mb}MB · VAE ${m.vae_file}` : '模型文件或配套 VAE 未就绪')}">
       ${m.ready ? '✓' : '⚠'} ${escHtml(m.label)}${m.ready ? ' 已就绪' : ' 未就绪'}</span>`).join('') +
-      (modelData.missing_variants?.length ? `<span class="up-mchip missing">未提供：RelayVSR x4 / SeedVR2 7B</span>` : '');
+      (modelData.missing_variants?.length
+        ? `<span class="up-mchip missing">未就绪：${escHtml(modelData.missing_variants.join(' / '))}</span>` : '');
   }
   const key = (p) => String(p || '').replace(/\\/g, '/').toLowerCase();
   const workKeys = new Set(works.map(w => key(w.path)));
@@ -4774,9 +7865,934 @@ async function openUpscaleModal(initialSrc = '') {
   poll();
 }
 
+async function openRefmodModal() {
+  let list = { items: [] };
+  try { list = await api.refmods(); refmods = list; } catch (e) { /* show empty list */ }
+  const items = list.items || [];
+  const box = el(`<div class="col" style="gap:10px;width:min(840px,92vw);max-height:88vh;overflow:auto"></div>`);
+  box.innerHTML = `<div class="row" style="align-items:center;gap:8px">
+      <h3 class="grow" style="margin:0">🧩 RefMod 参考库（Tela 原生）</h3>
+      <button type="button" class="btn small ghost rm-close">关闭</button>
+    </div>
+    <div class="muted" style="line-height:1.6">RefMod 会把图片/视频/音频参考预先编码成 latent，后续渲染用 <code>--refmod</code> 直接复用，省去重复编码。烘焙任务会进入当前任务队列并独占 GPU；生成中的任务请等完成或先暂停队列。烘焙完成后在每个生成组的「🧪 Tela 官方高级功能 → RefMod」里选择。</div>
+    <div class="card col" style="gap:6px">
+      <b>已有 RefMod</b>
+      <div class="rm-list col" style="gap:4px">${items.length ? items.map(x =>
+        `<div class="row" style="gap:8px;align-items:center"><span class="grow" title="${escHtml(x.path || '')}">${escHtml(x.name || x.id)} <span class="muted">(${escHtml(x.id)}${x.size_mb ? ' · ' + x.size_mb + ' MB' : ''}${x.concept ? ' · ' + escHtml(x.concept) : ''}${x.description ? ' · ' + escHtml(x.description) : ''})</span></span></div>`).join('')
+        : '<span class="muted">还没有已烘焙的 RefMod。</span>'}</div>
+    </div>
+    <div class="card col" style="gap:6px">
+      <b>烘焙新的 RefMod</b>
+      <label>参考素材（可多选：图片 / 视频 / 音频）</label>
+      <input type="file" id="rm-files" accept="image/*,video/*,audio/*" multiple>
+      <div class="grid2">
+        <div><label>显示名称（可中文）</label><input type="text" id="rm-name" placeholder="例如：女主定妆 / 场景咖啡厅"></div>
+        <div><label>说明 description（可选）</label><input type="text" id="rm-description" placeholder="用于标注 / 检索的说明"></div>
+        <div><label>概念类型</label><select id="rm-concept"><option value="character">character · 角色</option><option value="object">object · 物体</option><option value="scene">scene · 场景</option><option value="style">style · 风格</option><option value="voice">voice · 声音</option><option value="other">other</option></select></div>
+        <div><label>保留程度</label><select id="rm-retention"><option value="fully_preserved">fully_preserved · 完整保留</option><option value="partially_preserved">partially_preserved</option><option value="attribute_transfer">attribute_transfer</option><option value="weak_reference">weak_reference</option></select></div>
+        <div><label>精度 dtype</label><select id="rm-dtype"><option value="f32">f32（默认）</option><option value="f16">f16</option><option value="bf16">bf16</option></select></div>
+        <div><label>可选：最多帧数 frames</label><input type="number" id="rm-frames" min="1" placeholder="留空默认"></div>
+        <div><label>可选：音频最长秒数 max-seconds</label><input type="number" id="rm-seconds" step="0.5" min="0.5" placeholder="留空默认"></div>
+        <div><label>可选：size（WxH 或 Xmp）</label><input type="text" id="rm-size" placeholder="如 1.0mp / 736x1024"></div>
+      </div>
+      <label>可选：参考保留遮罩 mask（图片，统一作用于本批所有视觉来源）</label>
+      <input type="file" id="rm-mask" accept="image/*">
+      <div class="row" style="gap:8px;align-items:center"><button type="button" class="btn ok" id="rm-bake">开始烘焙（加入队列）</button><span class="muted" id="rm-status"></span></div>
+      <div class="muted" style="line-height:1.5">生成文件保存在 <code>models/refmods/</code>；<code>name</code> 自动转换为 ASCII 文件名。description / mask / size 为可选官方构建参数；mask 仅作用于图片/视频来源，纯音频来源不会使用。烘焙期间请不要删除正在使用的参考素材。</div>
+    </div>`;
+  openModal(box);
+  box.querySelector('.rm-close').onclick = closeModal;
+  const status = box.querySelector('#rm-status');
+  const bakeBtn = box.querySelector('#rm-bake');
+  bakeBtn.onclick = async () => {
+    const files = Array.from(box.querySelector('#rm-files').files || []);
+    if (!files.length) { toast('请先选择至少一个参考素材', 'warn'); return; }
+    const maskFile = (box.querySelector('#rm-mask').files || [])[0] || null;
+    const isVisual = (f) => /^(image|video)\//.test(f.type || '') || /\.(png|jpe?g|webp|bmp|gif|tiff?|avif|mp4|mov|mkv|webm|m4v|avi)$/i.test(f.name || '');
+    if (maskFile && !files.some(isVisual)) { toast('遮罩 mask 只能用于图片/视频 RefMod 来源', 'warn', 6000); return; }
+    const label = box.querySelector('#rm-name').value.trim() || ('RefMod ' + new Date().toLocaleString('zh-CN'));
+    const description = box.querySelector('#rm-description').value.trim();
+    const sizeVal = box.querySelector('#rm-size').value.trim();
+    if (sizeVal && !/^(?:\d+(?:\.\d+)?mp|\d+x\d+)$/i.test(sizeVal)) {
+      toast('size 格式应为 WxH 或 Xmp，例如 1.0mp / 736x1024', 'warn', 6000);
+      return;
+    }
+    const slugBase = label.normalize('NFKD').replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'refmod';
+    const slug = `${slugBase}_${Date.now().toString(36).slice(-4)}`;
+    const params = {
+      project_id: pid, sources: [], refmod_name: slug, name: label,
+      concept: box.querySelector('#rm-concept').value,
+      retention: box.querySelector('#rm-retention').value,
+      dtype: box.querySelector('#rm-dtype').value,
+    };
+    const fr = parseInt(box.querySelector('#rm-frames').value, 10);
+    const ms = parseFloat(box.querySelector('#rm-seconds').value);
+    if (Number.isFinite(fr) && fr > 0) params.frames = fr;
+    if (Number.isFinite(ms) && ms > 0) params.max_seconds = ms;
+    if (description) params.description = description;
+    if (sizeVal) params.size = sizeVal;
+    bakeBtn.disabled = true;
+    try {
+      for (let i = 0; i < files.length; i++) {
+        status.textContent = `上传参考素材 ${i + 1}/${files.length}…`;
+        const up = await api.upload(files[i], pid, 'ref');
+        params.sources.push({ path: up.path });
+      }
+      if (maskFile) {
+        status.textContent = '上传遮罩…';
+        const upMask = await api.upload(maskFile, pid, 'ref');
+        params.mask = upMask.path;
+      }
+      status.textContent = '提交烘焙任务…';
+      const job = await api.createJob({ type: 'refmod', title: `RefMod · ${label}`, params });
+      status.textContent = `已入队 ${job.id}，等待烘焙…`;
+      const deadline = Date.now() + 30 * 60 * 1000;
+      while (Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 1500));
+        const st = await api.getJob(job.id);
+        if (st.status === 'running') status.textContent = `${st.stage || '烘焙中'} ${Math.round((st.progress || 0) * 100)}%`;
+        if (st.status === 'done') {
+          toast(`RefMod 烘焙完成：${label}，已保存到 models/refmods/${slug}.safetensors`, 'ok', 7000);
+          await new Promise(r => setTimeout(r, 300));
+          refmods = await api.refmods().catch(() => refmods);
+          if (document.getElementById('pj-groups')) renderGroups();
+          openRefmodModal();
+          return;
+        }
+        if (['failed', 'cancelled', 'canceled', 'error'].includes(st.status)) {
+          toast(`RefMod 烘焙失败：${String(st.error || st.stage || '').slice(0, 300)}`, 'err', 9000);
+          bakeBtn.disabled = false;
+          return;
+        }
+      }
+      toast('RefMod 烘焙等待超时，请到队列查看任务状态', 'warn', 7000);
+      bakeBtn.disabled = false;
+    } catch (e) {
+      toast(`RefMod 烘焙请求失败：${e.message}`, 'err', 7000);
+      bakeBtn.disabled = false;
+    }
+  };
+}
+
+// ------------------------------------------- official model recipes (tela pull)
+
+function _pullSizeLabel(n) {
+  n = Number(n) || 0;
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + ' GB';
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + ' MB';
+  if (n >= 1e3) return (n / 1e3).toFixed(0) + ' KB';
+  return n + ' B';
+}
+
+async function openPullRecipesDialog() {
+  const state = { data: null, selections: {}, task: null, timer: null, fetchArmed: false, error: '', closed: false };
+  const box = el(`<div class="col" style="gap:10px;width:min(1040px,96vw);max-height:92vh;overflow:auto">
+    <div class="row" style="align-items:center;gap:8px">
+      <h3 class="grow" style="margin:0">📦 官方模型配方（tela pull）</h3>
+      <button type="button" class="btn small ghost" id="pull-quantize" title="调用 tela quantize 烘焙 INT4/W4A8 或 NVFP4 checkpoint">🧪 量化烘焙</button>
+      <button type="button" class="btn small ghost" id="pull-close">关闭</button>
+    </div>
+    <div class="muted" style="line-height:1.6">
+      读取 Tela 内置 <code>presets/recipes.json</code>；本地状态只比较文件大小，“离线校验”按官方清单逐个计算 SHA256（不联网）。
+      “补齐缺失/下载”会调用 <code>tela pull</code> 写入 Ccc 的 models 目录并可能占用数十 GB；建议先停止引擎，确认磁盘和网络后再操作。
+    </div>
+    <div id="pull-dir" class="muted"></div>
+    <div id="pull-list" class="col" style="gap:10px"><div class="muted">正在读取 Tela 模型配方…</div></div>
+    <div id="pull-task" class="card col" style="display:none;gap:6px">
+      <div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
+        <b id="pull-task-title">模型任务</b>
+        <span id="pull-task-status" class="muted"></span>
+        <button type="button" class="btn small ghost" id="pull-cancel" style="display:none">取消任务</button>
+      </div>
+      <pre id="pull-task-log" style="margin:0;max-height:260px;overflow:auto;white-space:pre-wrap;font-size:12px;line-height:1.45"></pre>
+    </div>
+  </div>`);
+  const list = box.querySelector('#pull-list');
+  const dirLine = box.querySelector('#pull-dir');
+
+  function showTask() {
+    const panel = box.querySelector('#pull-task');
+    if (!state.task) { panel.style.display = 'none'; return; }
+    const t = state.task;
+    panel.style.display = '';
+    const picks = Object.entries(t.quant || {}).map(([k, v]) => `${k}=${v}`).join(' / ');
+    box.querySelector('#pull-task-title').textContent =
+      `${t.mode === 'fetch' ? '下载/补齐' : '离线校验'} · ${t.recipe}${picks ? ' · ' + picks : ''}`;
+    const map = { running: '运行中…', done: '完成', error: '失败', cancelled: '已取消' };
+    const label = map[t.status] || t.status;
+    box.querySelector('#pull-task-status').textContent =
+      label + (t.error && t.error !== label ? '：' + t.error : '');
+    const log = box.querySelector('#pull-task-log');
+    log.textContent = (t.log || []).join('\n');
+    log.scrollTop = log.scrollHeight;
+    const running = t.status === 'running';
+    box.querySelector('#pull-cancel').style.display = running ? '' : 'none';
+    for (const b of box.querySelectorAll('.pull-verify-btn, .pull-fetch-btn')) b.disabled = running;
+  }
+
+  async function startTask(mode, rec) {
+    if (!state.data || (state.task && state.task.status === 'running')) return;
+    const quant = {};
+    for (const comp of rec.components || []) {
+      quant[comp.name] = state.selections[`${rec.name}:${comp.name}`] || comp.default;
+    }
+    try {
+      const body = { recipe: rec.name, quant };
+      if (mode === 'fetch') body.confirm = true;
+      const task = mode === 'fetch' ? await api.pullFetch(body) : await api.pullVerify(body);
+      state.task = task;
+      showTask();
+      if (task.status === 'running') schedulePoll();
+    } catch (e) {
+      toast(`模型任务启动失败：${e.message}`, 'err', 6500);
+    }
+  }
+
+  function renderList() {
+    state.fetchArmed = false;
+    if (!state.data) {
+      list.innerHTML = `<div class="muted">${state.error ? escHtml(state.error) : '正在读取 Tela 模型配方…'}</div>`;
+      return;
+    }
+    dirLine.textContent = `本地模型目录：${state.data.models_dir || ''}`;
+    list.innerHTML = '';
+    const recipes = state.data.recipes || [];
+    if (!recipes.length) {
+      list.appendChild(el('<div class="muted">Tela 配方清单为空</div>'));
+      return;
+    }
+    for (const rec of recipes) {
+      const card = el('<div class="card col" style="gap:8px"></div>');
+      const head = el('<div class="row" style="align-items:center;gap:8px;flex-wrap:wrap"></div>');
+      head.appendChild(el(`<b>${escHtml(rec.name)}</b>`));
+      const lic = rec.license || {};
+      if (lic.name) {
+        const licHtml = lic.url
+          ? `<a href="${escHtml(lic.url)}" target="_blank" rel="noopener">${escHtml(lic.name)}</a>`
+          : escHtml(lic.name);
+        head.appendChild(el(`<span class="muted">许可：${licHtml}</span>`));
+      }
+      card.appendChild(head);
+      if (rec.description) card.appendChild(el(`<div class="muted">${escHtml(rec.description)}</div>`));
+      for (const comp of rec.components || []) {
+        const variants = comp.variants || [];
+        if (!variants.length) continue;
+        const key = `${rec.name}:${comp.name}`;
+        const selId = `pull-sel-${rec.name}-${comp.name}`;
+        const sel = el(`<select id="${escHtml(selId)}"></select>`);
+        sel.innerHTML = variants.map(v =>
+          `<option value="${escHtml(v.format)}">${escHtml(v.format)} · ${escHtml(_pullSizeLabel(v.bytes))} · ${escHtml(v.dest)}</option>`).join('');
+        sel.value = state.selections[key] || comp.default || variants[0].format;
+        state.selections[key] = sel.value;
+        const autoTxt = Object.keys(comp.auto || {}).length
+          ? ` · auto: ${Object.entries(comp.auto || {}).map(([k, v]) => `${k}=${v}`).join(', ')}`
+          : '';
+        const row = el('<div class="col" style="gap:4px"></div>');
+        row.appendChild(el(`<div class="row" style="align-items:center;gap:8px;flex-wrap:wrap"><label for="${escHtml(selId)}" style="min-width:120px"><b>${escHtml(comp.name)}</b></label><span class="muted">默认 ${escHtml(comp.default || '')}${escHtml(autoTxt)}</span></div>`));
+        const info = el('<div class="muted" style="line-height:1.5"></div>');
+        const apply = () => {
+          state.selections[key] = sel.value;
+          const v = variants.find(x => x.format === sel.value) || variants[0];
+          const local = v.local || {};
+          let st = '未安装';
+          let color = 'inherit';
+          if (local.exists && local.size_ok) { st = '已安装 · 大小匹配'; color = 'var(--ok, #3fb950)'; }
+          else if (local.exists) { st = `本地文件大小不符（${_pullSizeLabel(local.bytes)}）`; color = 'var(--warn, #d29922)'; }
+          info.innerHTML = `<span style="color:${color}">${escHtml(st)}</span> · 目标 <code>${escHtml(v.dest)}</code><br>` +
+            `来源 <code>${escHtml(v.repo || '')}/${escHtml(v.path || '')}</code>${v.rev ? ' @ ' + escHtml(String(v.rev).slice(0, 10)) : ''} · ` +
+            `SHA256 <code>${escHtml(String(v.sha256 || '').slice(0, 16))}…</code>`;
+        };
+        sel.onchange = apply;
+        apply();
+        row.appendChild(sel);
+        row.appendChild(info);
+        card.appendChild(row);
+      }
+      const actions = el('<div class="row" style="gap:8px;align-items:center;flex-wrap:wrap"></div>');
+      const verifyBtn = el('<button type="button" class="btn small pull-verify-btn">🔍 离线校验 SHA256（不联网）</button>');
+      const fetchBtn = el('<button type="button" class="btn small ghost pull-fetch-btn">⬇ 补齐缺失 / 下载</button>');
+      verifyBtn.onclick = () => startTask('verify', rec);
+      fetchBtn.onclick = async () => {
+        if (state.task && state.task.status === 'running') return;
+        if (state.fetchArmed) {
+          state.fetchArmed = false;
+          fetchBtn.textContent = '⬇ 补齐缺失 / 下载';
+          await startTask('fetch', rec);
+          return;
+        }
+        state.fetchArmed = true;
+        fetchBtn.textContent = '⚠ 再点一次确认下载（可能数十 GB）';
+        setTimeout(() => {
+          state.fetchArmed = false;
+          if (fetchBtn.isConnected) fetchBtn.textContent = '⬇ 补齐缺失 / 下载';
+        }, 6000);
+      };
+      actions.append(verifyBtn, fetchBtn,
+        el('<span class="muted">校验会读取全部所选文件，数十 GB 时可能需要数分钟</span>'));
+      card.appendChild(actions);
+      list.appendChild(card);
+    }
+    if (state.task) showTask();
+  }
+
+  function schedulePoll() {
+    if (state.closed) return;
+    if (state.timer) clearTimeout(state.timer);
+    state.timer = setTimeout(pollTask, 1000);
+  }
+
+  async function pollTask() {
+    state.timer = null;
+    if (state.closed) return;
+    if (!state.task || state.task.status !== 'running') return;
+    try {
+      const t = await api.pullTask(state.task.id);
+      state.task = t;
+      showTask();
+      if (t.status === 'running') { schedulePoll(); return; }
+      await refresh();
+    } catch (e) {
+      schedulePoll();
+    }
+  }
+
+  async function refresh() {
+    if (state.closed) return;
+    try {
+      const data = await api.modelRecipes();
+      state.data = data;
+      state.error = '';
+      if (data.active_task) {
+        state.task = data.active_task;
+        if (data.active_task.status === 'running') schedulePoll();
+      }
+    } catch (e) {
+      state.error = e.message;
+    }
+    renderList();
+    if (state.task) showTask();
+  }
+
+  box.querySelector('#pull-close').onclick = () => {
+    state.closed = true;
+    if (state.timer) clearTimeout(state.timer);
+    closeModal();
+  };
+  box.querySelector('#pull-quantize').onclick = () => {
+    state.closed = true;
+    if (state.timer) clearTimeout(state.timer);
+    closeModal();
+    openQuantizeDialog();
+  };
+  box.querySelector('#pull-cancel').onclick = async () => {
+    if (!state.task || state.task.status !== 'running') return;
+    try {
+      state.task = await api.pullCancel(state.task.id);
+      showTask();
+      if (state.task.status === 'running') schedulePoll();
+      else await refresh();
+    } catch (e) {
+      toast(`取消模型任务失败：${e.message}`, 'err', 6000);
+    }
+  };
+  openModal(box);
+  await refresh();
+}
+
+// ------------------------------------------- official quantize (tela quantize)
+
+async function openQuantizeDialog() {
+  const box = el(`<div class="col" style="gap:10px;width:min(880px,96vw);max-height:92vh;overflow:auto">
+    <div class="row" style="align-items:center;gap:8px">
+      <h3 class="grow" style="margin:0">🧪 Tela quantize 量化烘焙</h3>
+      <button type="button" class="btn small ghost" id="qz-close">关闭</button>
+    </div>
+    <div class="muted" style="line-height:1.6">
+      调用 Tela 官方 <code>tela quantize</code>，把原始 INT8/BF16 checkpoint 烘焙为 INT4/W4A8 或 NVFP4。
+      Qwen3-VL 文本编码器导出到 <code>text_encoders/</code>，H3 DiT 导出到 <code>diffusion_models/</code>；任务进入 Ccc 队列，运行前会释放引擎显存。
+      DiT 量化输出较大（约 11–13GB）且耗时较长；NVFP4 面向 Blackwell（RTX 50 系）优先，非 Blackwell 的可用性以 Tela 预检与加载结果为准。
+    </div>
+    <div class="card col" style="gap:8px">
+      <div class="adv-field"><label for="qz-source">源 checkpoint（原始 INT8/BF16；Qwen3-VL 或 H3 DiT）</label><select id="qz-source"></select></div>
+      <div id="qz-source-info" class="muted" style="line-height:1.5"></div>
+      <div class="row" style="gap:12px;flex-wrap:wrap">
+        <label>目标格式 <select id="qz-format" style="width:170px"><option value="int4">int4 / W4A8（通用）</option><option value="nvfp4">nvfp4（Blackwell 优先）</option></select></label>
+        <label style="flex:1;min-width:260px">输出文件名 <input id="qz-name" type="text" style="width:100%"></label>
+      </div>
+      <div id="qz-target" class="muted" style="line-height:1.5"></div>
+    </div>
+    <div class="card col" style="gap:8px" id="qz-hessian-card">
+      <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
+        <b class="grow">Hessian 校准数据（可选，用于更高质量 INT4 / NVFP4）</b>
+        <button type="button" class="btn small ghost" id="qz-hessian-refresh">刷新</button>
+        <button type="button" class="btn small" id="qz-capture">采集 Hessian…</button>
+      </div>
+      <div class="adv-field"><label for="qz-hessians">校准目录（必须来自当前源 checkpoint）</label><select id="qz-hessians" style="width:100%"><option value="">不使用</option></select></div>
+      <div id="qz-hessians-info" class="muted" style="line-height:1.5">采集由 Tela 官方 <code>--capture-hessians</code> 在渲染过程中实时累积；H3-Image 约 30.9GiB（video 单组），H3 视频约 61.7GiB（video+audio 两组）。</div>
+    </div>
+    <details class="adv-details">
+      <summary>高级量化选项（可选）</summary>
+      <div class="col" style="gap:8px;padding-top:8px">
+        <div id="qz-had-row" class="adv-field"><label>Hadamard（仅 nvfp4）<select id="qz-hadamard" style="width:160px"><option value="">默认</option><option value="none">none</option><option value="16">16</option></select></label></div>
+        <div id="qz-dit-only" class="col" style="gap:8px">
+          <div class="row" style="gap:12px;flex-wrap:wrap">
+            <label>av-lambda <input id="qz-av-lambda" type="number" step="0.01" min="0" placeholder="默认 0.25 / 0.35" style="width:140px"></label>
+            <label>keep-int8-blocks <input id="qz-keep-blocks" type="text" placeholder="例如 0,3,7" style="width:180px"></label>
+          </div>
+          <label>LoRA spec（DiT，可选，例如 name.safetensors:1.0:branch）<input id="qz-lora" type="text" placeholder="仅 DiT 量化支持"></label>
+        </div>
+        <div class="row" style="gap:12px;flex-wrap:wrap">
+          <label style="flex:1;min-width:260px">act-scales 文件（可选）<input id="qz-act-scales" type="text" placeholder="例如 models/.../qwen3vl-act-scales.safetensors"></label>
+        </div>
+      </div>
+    </details>
+    <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
+      <button type="button" class="btn ok" id="qz-go" disabled>开始量化（加入队列）</button>
+      <span id="qz-status" class="muted">正在读取可量化模型…</span>
+    </div>
+  </div>`);
+  const sourceSel = box.querySelector('#qz-source');
+  const formatSel = box.querySelector('#qz-format');
+  const nameIn = box.querySelector('#qz-name');
+  const srcInfo = box.querySelector('#qz-source-info');
+  const targetLine = box.querySelector('#qz-target');
+  const status = box.querySelector('#qz-status');
+  const goBtn = box.querySelector('#qz-go');
+  const hadRow = box.querySelector('#qz-had-row');
+  const ditOnly = box.querySelector('#qz-dit-only');
+  const hessCard = box.querySelector('#qz-hessian-card');
+  const hessSel = box.querySelector('#qz-hessians');
+  const hessInfo = box.querySelector('#qz-hessians-info');
+  let data = null;
+  let lastSuggested = '';
+  box.querySelector('#qz-close').onclick = () => closeModal();
+
+  function currentSource() {
+    return (data && data.sources || []).find(s => s.path === sourceSel.value) || null;
+  }
+  function refreshTargetLine() {
+    const s = currentSource();
+    if (!s) { targetLine.textContent = ''; return; }
+    const name = nameIn.value.trim() || '(未填写)';
+    targetLine.textContent = `输出：${s.output_dir}\\${name}`;
+  }
+  function fillHessians(preferred = '') {
+    const s = currentSource();
+    hessSel.innerHTML = '<option value="">不使用</option>';
+    if (!s || s.kind !== 'diffusion') {
+      hessCard.style.display = 'none';
+      hessSel.value = '';
+      return;
+    }
+    hessCard.style.display = '';
+    const relevant = (data?.hessians || []).filter(h => h.complete !== false && (!h.source || _samePath(h.source, s.path)));
+    for (const h of relevant) {
+      const opt = document.createElement('option');
+      opt.value = h.path;
+      opt.textContent = `${h.name || h.id} · ${h.size_gb ?? 0} GiB · ${(h.groups || []).join('+')}`;
+      hessSel.appendChild(opt);
+    }
+    if (preferred && Array.from(hessSel.options).some(o => o.value === preferred)) hessSel.value = preferred;
+    const picked = relevant.find(h => h.path === hessSel.value);
+    if (picked) {
+      hessInfo.innerHTML = `已选：<code>${escHtml(picked.path)}</code> · ${escHtml(picked.source_name || '未知源')} · ${escHtml((picked.groups || []).join('+'))} · ${picked.size_gb ?? 0} GiB`;
+    } else {
+      hessInfo.textContent = relevant.length
+        ? '可选：使用同一源 checkpoint 的已采集 Hessian。跨微调/模型使用会被后端拒绝。'
+        : '当前源还没有已完成的 Hessian 校准数据。点「采集 Hessian…」后等待任务完成，再刷新或重新打开本弹窗。';
+    }
+  }
+  function updateUi(forceName) {
+    const s = currentSource();
+    if (!s) { goBtn.disabled = true; return; }
+    const fmt = formatSel.value;
+    const kindLabel = s.kind === 'text_encoder' ? 'Qwen3-VL 文本编码器' : 'DiT / 扩散模型';
+    srcInfo.textContent = `${kindLabel} · ${s.rel} · ${_pullSizeLabel(s.bytes)}`;
+    const suggested = (s.suggestions && s.suggestions[fmt]) ||
+      `${s.name.replace(/\.safetensors$/i, '')}_${fmt}.safetensors`;
+    if (forceName || !nameIn.value.trim() || nameIn.value === lastSuggested) nameIn.value = suggested;
+    lastSuggested = suggested;
+    hadRow.style.display = fmt === 'nvfp4' ? '' : 'none';
+    ditOnly.style.display = s.kind === 'diffusion' ? '' : 'none';
+    fillHessians(hessSel.value);
+    goBtn.disabled = false;
+    refreshTargetLine();
+  }
+  sourceSel.onchange = () => updateUi(false);
+  formatSel.onchange = () => updateUi(false);
+  nameIn.oninput = refreshTargetLine;
+  hessSel.onchange = () => fillHessians(hessSel.value);
+  box.querySelector('#qz-hessian-refresh').onclick = async () => {
+    const keep = hessSel.value;
+    try {
+      data = await api.quantizeOptions();
+      fillHessians(keep);
+    } catch (e) {
+      hessInfo.textContent = `刷新 Hessian 列表失败：${e.message}`;
+    }
+  };
+  box.querySelector('#qz-capture').onclick = () => {
+    const s = currentSource();
+    openHessianCaptureDialog(s && s.kind === 'diffusion' ? s.path : '');
+  };
+
+  goBtn.onclick = async () => {
+    const s = currentSource();
+    if (!s) return;
+    const name = nameIn.value.trim();
+    if (!/^[A-Za-z0-9._-]+\.safetensors$/.test(name)) {
+      status.textContent = '输出文件名只允许字母、数字、点、下划线、连字符，并以 .safetensors 结尾';
+      return;
+    }
+    const fmt = formatSel.value;
+    const params = {
+      quantize_source: s.path,
+      quantize_format: fmt,
+      quantize_output_dir: s.output_dir,
+      quantize_output_name: name,
+    };
+    const had = box.querySelector('#qz-hadamard').value;
+    if (fmt === 'nvfp4' && had) params.quantize_hadamard = had;
+    if (s.kind === 'diffusion') {
+      const av = box.querySelector('#qz-av-lambda').value.trim();
+      if (av) {
+        const avn = Number(av);
+        if (!Number.isFinite(avn) || avn < 0) { status.textContent = 'av-lambda 需要是非负数字'; return; }
+        params.quantize_av_lambda = avn;
+      }
+      const keep = box.querySelector('#qz-keep-blocks').value.trim();
+      if (keep) params.quantize_keep_int8_blocks = keep;
+      const lora = box.querySelector('#qz-lora').value.trim();
+      if (lora) params.quantize_lora = lora;
+    }
+    const act = box.querySelector('#qz-act-scales').value.trim();
+    if (act) params.quantize_act_scales = act;
+    const hess = hessSel.value.trim();
+    if (hess) params.quantize_hessians = hess;
+    try {
+      goBtn.disabled = true;
+      status.textContent = '提交量化任务…';
+      const j = await api.createJob({ type: 'quantize', title: `量化烘焙 · ${s.name} → ${name}`, params });
+      status.textContent = `已入队 ${j.id}；可在顶栏「队列」查看进度或取消。`;
+      toast(`🧪 量化任务已入队：${j.id}`, 'ok', 5000);
+    } catch (e) {
+      goBtn.disabled = false;
+      status.textContent = `提交失败：${e.message}`;
+    }
+  };
+  openModal(box);
+  try {
+    data = await api.quantizeOptions();
+    sourceSel.innerHTML = '';
+    for (const [kind, label] of [['diffusion', '扩散模型 DiT'], ['text_encoder', '文本编码器']]) {
+      const group = document.createElement('optgroup');
+      group.label = label;
+      for (const s of (data.sources || []).filter(x => x.kind === kind)) {
+        const opt = document.createElement('option');
+        opt.value = s.path;
+        opt.textContent = `${s.name} · ${_pullSizeLabel(s.bytes)} · ${s.rel}`;
+        group.appendChild(opt);
+      }
+      if (group.children.length) sourceSel.appendChild(group);
+    }
+    if (!sourceSel.options.length) {
+      status.textContent = '未找到可量化的 .safetensors 源文件';
+      return;
+    }
+    updateUi(true);
+    status.textContent = '选择源 checkpoint 与目标格式后开始；任务会进入 Ccc 队列。';
+  } catch (e) {
+    status.textContent = `读取可量化模型失败：${e.message}`;
+  }
+}
+
+async function openHessianCaptureDialog(preselectSource = '') {
+  let data;
+  try {
+    data = await api.quantizeOptions();
+  } catch (e) {
+    toast(`读取 Hessian 可采集模型失败：${e.message}`, 'err', 6000);
+    return;
+  }
+  const sources = (data.sources || []).filter(s =>
+    s.kind === 'diffusion' && /h3|minimax/i.test(s.name || '') && /int8|bf16/i.test(s.name || ''));
+  const box = el(`<div class="col" style="gap:10px;width:min(780px,94vw);max-height:90vh;overflow:auto">
+    <div class="row" style="align-items:center;gap:8px">
+      <h3 class="grow" style="margin:0">📊 Hessian 校准采集（Tela 官方 --capture-hessians）</h3>
+      <button type="button" class="btn small ghost" id="hs-close">关闭</button>
+    </div>
+    <div class="muted" style="line-height:1.6">
+      Tela 会在真实渲染的 200 层 DiT 上逐层累积 Hessian，随后可用于 <code>tela quantize --hessians</code> 烘焙 INT4 / NVFP4。
+      采集目录自动写入 <code>models/hessians/&lt;任务ID&gt;/</code>，并附 <code>ccc-hessian.json</code> 元数据。
+      H3-Image 只生成 <code>video</code> 单组（约 30.9GiB）；H3 视频生成 <code>video+audio</code> 双组（约 61.7GiB）。
+      每条提示词都会独立完整采样，并累积到同一个校准目录的 manifest（clips 递增）；时间随提示词条数成倍增加。
+      采集会停止当前引擎并独占 GPU，不能同时渲染；只支持 INT8/BF16 源 checkpoint，不使用 LoRA / 缓存 / ControlNet。
+    </div>
+    <div class="card col" style="gap:8px">
+      <div class="adv-field"><label for="hs-source">H3 源 checkpoint（INT8 / BF16）</label><select id="hs-source" style="width:100%"></select></div>
+      <div class="adv-field"><label for="hs-prompt">校准提示词（每行一条，最多 16 条；每条独立采样并累积到同一目录）</label><textarea id="hs-prompt" rows="5" style="width:100%"></textarea></div>
+      <div id="hs-prompts-count" class="muted"></div>
+      <div class="row" style="gap:12px;flex-wrap:wrap">
+        <label>尺寸 size <input id="hs-size" type="text" placeholder="1024x1024" style="width:150px"></label>
+        <label>Seed <input id="hs-seed" type="number" min="1" placeholder="424242" style="width:130px"></label>
+        <label id="hs-frames-row">帧数 frames <input id="hs-frames" type="number" min="1" max="121" style="width:100px"></label>
+        <label>采样步数 <input id="hs-steps" type="number" min="1" max="6" style="width:100px"></label>
+      </div>
+      <div id="hs-plan" class="muted" style="line-height:1.5"></div>
+    </div>
+    <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
+      <button type="button" class="btn ok" id="hs-go">开始采集（加入队列）</button>
+      <span id="hs-status" class="muted"></span>
+    </div>
+    <div class="muted" style="line-height:1.5">
+      使用同一源 checkpoint 的校准数据量化；不同微调/模型之间迁移会被 Ccc 拒绝。多提示词会累积为同一目录的多个 clip，磁盘占用不随条数成倍增加但耗时增加。采集期间请确保磁盘空间充足且不要取消或终止任务，失败/取消会自动清理未完成的采集目录。
+    </div>
+  </div>`);
+  const sourceSel = box.querySelector('#hs-source');
+  const promptIn = box.querySelector('#hs-prompt');
+  const sizeIn = box.querySelector('#hs-size');
+  const seedIn = box.querySelector('#hs-seed');
+  const framesIn = box.querySelector('#hs-frames');
+  const framesRow = box.querySelector('#hs-frames-row');
+  const stepsIn = box.querySelector('#hs-steps');
+  const promptCount = box.querySelector('#hs-prompts-count');
+  const plan = box.querySelector('#hs-plan');
+  const status = box.querySelector('#hs-status');
+  const goBtn = box.querySelector('#hs-go');
+  const DEFAULT_PROMPT = 'A cinematic film still of a weathered stone workshop at dawn, warm window light, fine wood grain, 35mm lens, natural color.';
+  promptIn.value = DEFAULT_PROMPT;
+  seedIn.value = '424242';
+  for (const s of sources) {
+    const opt = document.createElement('option');
+    opt.value = s.path;
+    opt.textContent = `${s.name} · ${_pullSizeLabel(s.bytes)} · ${s.rel}`;
+    sourceSel.appendChild(opt);
+  }
+  function currentSource() {
+    return sources.find(s => s.path === sourceSel.value) || null;
+  }
+  function isImage(s) {
+    return /image/i.test(s?.name || '');
+  }
+  function updatePlan(resetValues = false) {
+    const s = currentSource();
+    if (!s) {
+      plan.textContent = '没有可用的 H3 INT8/BF16 DiT 源 checkpoint';
+      goBtn.disabled = true;
+      return;
+    }
+    const image = isImage(s);
+    if (resetValues) {
+      sizeIn.value = image ? '1024x1024' : '768x768';
+      framesIn.value = image ? '1' : '5';
+      stepsIn.value = image ? '6' : '25';
+      stepsIn.max = image ? '6' : '25';
+    }
+    framesIn.disabled = image;
+    framesIn.style.opacity = image ? '.55' : '';
+    framesRow.title = image ? 'H3-Image 固定 frames=1' : 'H3 视频采集帧数 1..121';
+    const prompts = promptIn.value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+    promptCount.textContent = `已填写 ${prompts.length} 条提示词` + (prompts.length > 1 ? '；每条会独立完整采样，时间约为单条的 ' + prompts.length + ' 倍。' : '。');
+    const steps = Number(stepsIn.value) || (image ? 6 : 25);
+    plan.textContent = image
+      ? `H3-Image：euler / ${steps} 步 / CFG 1 / shift 12-3 / spark off；只生成 video 单组，预计 30.9GiB；将累积 ${prompts.length} 个 clip。`
+      : `H3 视频：euler / ${steps} 步 / CFG 1 / shift 12-3 / spark off；生成 video+audio 两组，预计 61.7GiB，耗时较长；将累积 ${prompts.length} 个 clip。`;
+    goBtn.disabled = false;
+  }
+  sourceSel.onchange = () => updatePlan(true);
+  promptIn.addEventListener('input', () => updatePlan(false));
+  stepsIn.addEventListener('input', () => updatePlan(false));
+  box.querySelector('#hs-close').onclick = () => closeModal();
+  box.querySelector('#hs-go').onclick = async () => {
+    const s = currentSource();
+    if (!s) return;
+    const prompts = promptIn.value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+    if (!prompts.length) { status.textContent = '请填写至少一条校准提示词'; return; }
+    if (prompts.length > 16) { status.textContent = '校准提示词最多 16 条'; return; }
+    if (prompts.some(x => x.startsWith('@'))) { status.textContent = '提示词不能以 @ 开头（Tela 会当作 prompt 文件）'; return; }
+    const defaultSteps = isImage(s) ? 6 : 25;
+    const hessianSteps = Number(stepsIn.value);
+    if (!Number.isInteger(hessianSteps) || hessianSteps < 1 || hessianSteps > defaultSteps) {
+      status.textContent = `采样步数需为 1..${defaultSteps} 的整数`;
+      return;
+    }
+    const size = sizeIn.value.trim();
+    if (!/^(?:\d+x\d+|\d+(?:\.\d+)?mp)$/i.test(size)) {
+      status.textContent = '尺寸格式应为 WxH（32 的倍数）或 Xmp，例如 768x768 / 1.0mp';
+      return;
+    }
+    if (/x/i.test(size) && !/mp/i.test(size)) {
+      const [w, h] = size.toLowerCase().split('x').map(Number);
+      if (!Number.isFinite(w) || !Number.isFinite(h) || w < 320 || h < 320 || w % 32 || h % 32) {
+        status.textContent = 'WxH 的宽高需 ≥320 且为 32 的倍数';
+        return;
+      }
+    }
+    const seedText = seedIn.value.trim();
+    const seed = seedText === '' ? -1 : Number(seedText);
+    if (!Number.isInteger(seed) || (seed !== -1 && seed < 1)) {
+      status.textContent = 'Seed 需为 >=1 的固定整数，留空表示随机';
+      return;
+    }
+    let frames = 1;
+    if (!isImage(s)) {
+      frames = Number(framesIn.value);
+      if (!Number.isInteger(frames) || frames < 1 || frames > 121) {
+        status.textContent = '帧数需为 1..121 的整数';
+        return;
+      }
+    }
+    const params = {
+      hessian_source: s.path,
+      hessian_prompt: prompts[0],
+      hessian_prompts: prompts,
+      hessian_steps: hessianSteps,
+      hessian_size: size,
+      hessian_seed: seed,
+      hessian_frames: frames,
+    };
+    try {
+      goBtn.disabled = true;
+      status.textContent = '提交 Hessian 采集任务…';
+      const j = await api.createJob({ type: 'hessian', title: `Hessian 采集 · ${s.name}`, params });
+      status.textContent = `已入队 ${j.id}；完成后在「🧪 量化烘焙」里刷新 Hessian 列表再选择。`;
+      toast(`📊 Hessian 采集任务已入队：${j.id}`, 'ok', 6000);
+    } catch (e) {
+      goBtn.disabled = false;
+      status.textContent = `提交失败：${e.message}`;
+    }
+  };
+  if (!sources.length) {
+    status.textContent = '未找到可采集的 H3 INT8/BF16 DiT 模型';
+    goBtn.disabled = true;
+  } else {
+    if (preselectSource && sources.some(s => s.path === preselectSource)) sourceSel.value = preselectSource;
+    updatePlan(true);
+    status.textContent = '选择源 checkpoint、提示词与尺寸后开始；采集任务会进入 Ccc 队列。';
+  }
+  openModal(box);
+}
+
+function _batchGuideBlockReason(params) {
+  const present = (v) => !(v === undefined || v === null || v === '' || v === false ||
+    (Array.isArray(v) && v.length === 0) ||
+    (typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0));
+  const checks = [
+    ['first_frame', '首帧'], ['last_frame', '尾帧'], ['extend', 'Extend 续写'],
+    ['shots', '多镜头'], ['windowing', '窗口化'], ['controlnet', 'ControlNet'],
+    ['control', 'ControlNet 引导'], ['remake', 'Viggle Remake'],
+    ['remake_checkpoint', 'Viggle Remake'], ['canvas', '画布 / 局部重绘'],
+    ['mask', '遮罩 / 局部重绘'], ['facefix', 'FaceFix'], ['ref_mask', '参考遮罩'],
+    ['latent_upscaler', '潜空间放大'], ['refvsr_adapter', 'TaoMate-RefVSR'],
+    ['anyflow2', 'AnyFlow 2.0'], ['pih3_dwd', 'pi-H3 DWD'],
+    ['fasth3_omni', 'FastH3 Omni'], ['plato_mode', 'Plato Keys'],
+    ['dub', 'Dub 配音'], ['seamless', '无缝接力'], ['relay_source', '无缝接力'],
+    ['save_request', 'Request 保存'], ['batch_save_request', 'Request 保存'],
+  ];
+  for (const [key, label] of checks) {
+    if (present(params[key])) return `该组启用了「${label}」，Tela --guides 批处理暂不支持，请换用普通生成组或关闭该功能`;
+  }
+  const rt = String(params.ref_tokens || '').trim().toLowerCase();
+  if (rt.startsWith('pcrg') || rt.startsWith('codec')) {
+    return '该组启用了 ref-tokens pcrg / codec；批量 Guide 暂只支持 full 或留空，请关闭该组级覆盖';
+  }
+  return '';
+}
+
+async function openBatchGuidesDialog() {
+  const groups = st().gen_groups || [];
+  const box = el(`<div class="col" style="gap:10px;width:min(900px,96vw);max-height:92vh;overflow:auto">
+    <div class="row" style="align-items:center;gap:8px">
+      <h3 class="grow" style="margin:0">📚 批量 Guide 渲染（Tela 官方 --guides）</h3>
+      <button type="button" class="btn small ghost" id="bg-close">关闭</button>
+    </div>
+    <div class="muted" style="line-height:1.6">
+      选择一组合法的生成组作为模板；Ccc 会用该组的提示词、模型/采样设置、图片/音频参考和 RefMod 等，对每个选中的 guide 视频分别渲染一条输出。
+      每个 guide 单独作为视频参考，不会把多个视频同时送进同一次渲染；一次任务只加载一次模型。
+      输出自动写入本项目 <code>videos/</code>，并出现在作品库；Tela 默认文件名会包含 guide 名称。
+    </div>
+    <div class="card col" style="gap:8px">
+      <div class="adv-field"><label for="bg-group">模板生成组</label><select id="bg-group" style="width:100%"></select></div>
+      <div id="bg-summary" class="muted" style="line-height:1.5"></div>
+      <div id="bg-warning" class="muted" style="line-height:1.5;color:var(--warn)"></div>
+    </div>
+    <div class="card col" style="gap:8px">
+      <b>Guide 视频（可勾选组内视频参考，也可继续上传）</b>
+      <div id="bg-guides" class="col" style="gap:6px"></div>
+      <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+        <input type="file" id="bg-files" accept="video/*" multiple>
+        <span class="muted">上传到本项目 refs/，仅用于本次批量 Guide</span>
+      </div>
+      <div id="bg-count" class="muted"></div>
+    </div>
+    <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
+      <button type="button" class="btn ok" id="bg-go">开始批量渲染（加入队列）</button>
+      <span id="bg-status" class="muted"></span>
+    </div>
+    <div class="muted" style="line-height:1.5">
+      Tela --guides 不能与视频 --ref、首尾帧、多镜头、Request 保存或 stop-preview 同用；本工作台还限制窗口化、ControlNet、局部重绘/FaceFix、Remake、AnyFlow 2.0、pi-H3 DWD、FastH3 Omni、Plato Keys、潜空间放大、Dub 与无缝接力。组内已有视频参考会从普通 refs 中移除，改由 guide 列表逐条驱动。
+    </div>
+  </div>`);
+  const groupSel = box.querySelector('#bg-group');
+  const summary = box.querySelector('#bg-summary');
+  const warning = box.querySelector('#bg-warning');
+  const guideList = box.querySelector('#bg-guides');
+  const fileIn = box.querySelector('#bg-files');
+  const countEl = box.querySelector('#bg-count');
+  const status = box.querySelector('#bg-status');
+  const goBtn = box.querySelector('#bg-go');
+  let currentParams = null;
+  let currentError = '';
+  let guideItems = [];
+  let uploadSeq = 0;
+  const uploaded = [];
+  const VIDEO_RE = /\.(mp4|mov|mkv|webm|m4v|avi)$/i;
+
+  for (const g of groups) {
+    const opt = document.createElement('option');
+    opt.value = g.id;
+    opt.textContent = `${g.name || g.id} · ${g.size || ''} · ${g.frames || 73} 帧 · ${String(g.prompt || '').slice(0, 36)}`;
+    groupSel.appendChild(opt);
+  }
+
+  function isVideoRef(r) {
+    return String(r?.kind || '').toLowerCase() === 'video' || VIDEO_RE.test(String(r?.path || ''));
+  }
+  function refreshGuideList() {
+    const old = new Map(guideItems.map(x => [x.key, x.checked]));
+    const byKey = new Map();
+    for (const r of (currentParams?.refs || [])) {
+      if (!isVideoRef(r) || r.prompt_only) continue;
+      const p = String(r.path || '');
+      if (!p) continue;
+      const key = 'ref:' + p.toLowerCase();
+      if (!byKey.has(key)) byKey.set(key, { key, path: p, name: _fileNameOf(p), source: '组内视频参考' });
+    }
+    for (const u of uploaded) {
+      byKey.set(u.key, { key: u.key, file: u.file, name: u.file.name, source: '新上传' });
+    }
+    guideItems = Array.from(byKey.values()).map(x => ({
+      ...x, checked: old.has(x.key) ? old.get(x.key) : true,
+    }));
+    if (!guideItems.length) {
+      guideList.innerHTML = '<div class="muted">该组没有视频参考。可在下方上传一个或多个视频，每个视频会生成一条输出。</div>';
+    } else {
+      guideList.innerHTML = guideItems.map((x, i) =>
+        `<label class="row" style="gap:8px;align-items:center" title="${escHtml(x.path || '')}">
+          <input type="checkbox" data-bg-idx="${i}" ${x.checked ? 'checked' : ''}>
+          <span class="grow" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(x.name)}</span>
+          <span class="muted">${escHtml(x.source)}</span>
+        </label>`).join('');
+    }
+    const n = guideItems.filter(x => x.checked).length;
+    countEl.textContent = `已勾选 ${n} 个 guide；将生成 ${n} 条输出。`;
+    goBtn.disabled = !!currentError || !currentParams || n === 0;
+  }
+  function updateGroup() {
+    const g = groups.find(x => x.id === groupSel.value) || null;
+    currentParams = null;
+    currentError = '';
+    if (!g) {
+      summary.textContent = '当前项目没有可用的生成组。';
+      warning.textContent = '';
+      refreshGuideList();
+      return;
+    }
+    try {
+      currentParams = buildGroupParams(g);
+      currentError = _batchGuideBlockReason(currentParams);
+    } catch (e) {
+      currentError = `读取该组参数失败：${e.message}`;
+    }
+    if (currentParams) {
+      summary.innerHTML = `模板：<b>${escHtml(g.name || g.id)}</b> · ${escHtml(currentParams.size || '')} · ${currentParams.frames} 帧 · ${escHtml(String(currentParams.sampler || ''))} / ${currentParams.steps} 步 · Seed ${escHtml(String(currentParams.seed ?? -1))}<br>提示词：${escHtml(String(currentParams.prompt || '').slice(0, 180))}`;
+    } else {
+      summary.textContent = '';
+    }
+    warning.textContent = currentError;
+    status.textContent = currentError ? '该组暂不能用于批量 Guide' : '选择/上传 guide 后开始；任务会进入 Ccc 队列。';
+    refreshGuideList();
+  }
+
+  groupSel.onchange = updateGroup;
+  guideList.addEventListener('change', (e) => {
+    const cb = e.target.closest?.('input[data-bg-idx]');
+    if (!cb) return;
+    const item = guideItems[Number(cb.dataset.bgIdx)];
+    if (item) item.checked = !!cb.checked;
+    refreshGuideList();
+  });
+  fileIn.onchange = () => {
+    for (const f of Array.from(fileIn.files || [])) {
+      const key = `up_${uploadSeq++}_${f.name}_${f.size}_${f.lastModified}`;
+      uploaded.push({ key, file: f });
+    }
+    fileIn.value = '';
+    refreshGuideList();
+  };
+  box.querySelector('#bg-close').onclick = () => closeModal();
+  goBtn.onclick = async () => {
+    if (!currentParams || currentError) return;
+    const chosen = guideItems.filter(x => x.checked);
+    if (!chosen.length) {
+      status.textContent = '请至少勾选或上传一个 guide 视频';
+      return;
+    }
+    try {
+      goBtn.disabled = true;
+      status.textContent = '准备 guide 与参数…';
+      const paths = [];
+      for (const item of chosen) {
+        let p = item.path || '';
+        if (item.file) {
+          status.textContent = `上传 ${item.file.name}…`;
+          const up = await api.upload(item.file, pid, 'ref');
+          p = up.path;
+        }
+        if (p) paths.push(String(p));
+      }
+      const params = { ...currentParams };
+      const refs = (currentParams.refs || []).filter(r => !isVideoRef(r));
+      if (refs.length) params.refs = refs;
+      else delete params.refs;
+      params.project_id = pid;
+      params.batch_guides = Array.from(new Set(paths.map(p => p.toLowerCase()))).map(k => paths.find(p => p.toLowerCase() === k));
+      params.preview = 'off';
+      delete params.output_dir;
+      status.textContent = '提交批量 Guide 任务…';
+      const j = await api.createJob({
+        type: 'guides',
+        title: `批量 Guide · ${params.batch_guides.length} 个视频`,
+        params,
+      });
+      status.textContent = `已入队 ${j.id}；输出将写入项目 videos/ 并在完成时出现于作品库。`;
+      toast(`📚 批量 Guide 已入队：${j.id}`, 'ok', 6000);
+    } catch (e) {
+      status.textContent = `提交失败：${e.message}`;
+      goBtn.disabled = false;
+    }
+  };
+  if (!groups.length) {
+    groupSel.innerHTML = '<option value="">没有生成组</option>';
+    groupSel.disabled = true;
+    goBtn.disabled = true;
+    summary.textContent = '当前项目没有可用的生成组。';
+  } else {
+    groupSel.value = groups[0].id;
+    updateGroup();
+  }
+  openModal(box);
+}
+
 // ------------------------------------------------------ boot
 document.getElementById('btn-upscale').onclick = async () => {
   await openUpscaleModal();
+};
+document.getElementById('btn-refmod').onclick = async () => {
+  await openRefmodModal();
+};
+document.getElementById('btn-model-pull').onclick = async () => {
+  await openPullRecipesDialog();
 };
 
 const engBadge = document.getElementById('engine-badge');

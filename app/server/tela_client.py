@@ -190,6 +190,7 @@ def build_render_payload(params: dict) -> dict:
         ref_specs: list[str] = []
         pins: list[str] = []
         has_pins = False
+        image_exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif")
         for rf in refs:
             spec = hf(rf["path"])
             if rf.get("weight") is not None:
@@ -201,10 +202,20 @@ def build_render_payload(params: dict) -> dict:
             if rf.get("prompt_only"):
                 spec += ":prompt"
             ref_specs.append(spec)
-            pin = rf.get("pin")
-            pins.append("none" if pin in (None, "", "none") else str(int(pin)))
-            if pin not in (None, "", "none"):
-                has_pins = True
+            # Tela's --pins list maps only the raw --ref IMAGE entries (in
+            # order); video/audio refs must not contribute placeholder entries
+            # or the image pins shift and land on the wrong reference. Prefer
+            # the explicit `kind` added by the Studio, fall back to extension
+            # for older callers.
+            kind = str(rf.get("kind") or "").strip().lower()
+            is_image = kind == "image" or (
+                not kind and str(rf.get("path") or "").lower().endswith(image_exts)
+            )
+            if is_image:
+                pin = rf.get("pin")
+                pins.append("none" if pin in (None, "", "none") else str(int(pin)))
+                if pin not in (None, "", "none"):
+                    has_pins = True
         body["refs"] = ref_specs
         if has_pins:
             body["pins"] = ",".join(pins)
@@ -224,14 +235,58 @@ def build_render_payload(params: dict) -> dict:
         body["spark"] = params["spark"]
     if params.get("spark_topk"):
         body["spark-topk"] = params["spark_topk"]
+    if params.get("spark_warmup") not in (None, ""):
+        body["spark-warmup"] = params["spark_warmup"]
+    if params.get("spark_min_rows") not in (None, ""):
+        body["spark-min-rows"] = params["spark_min_rows"]
     if params.get("step_cache"):
         body["step-cache"] = params["step_cache"]
     if params.get("ref_tokens") not in (None, ""):
         body["ref-tokens"] = params["ref_tokens"]
+    if params.get("ref_vlm_drop") not in (None, ""):
+        body["ref-vlm-drop"] = params["ref_vlm_drop"]
+    if params.get("guide_megapixels") not in (None, ""):
+        body["guide-megapixels"] = params["guide_megapixels"]
+    if params.get("sheet_megapixels") not in (None, ""):
+        body["sheet-megapixels"] = params["sheet_megapixels"]
+    if params.get("ref_mask"):
+        body["ref-mask"] = hf(params["ref_mask"])
     if params.get("ref_cache"):
         body["ref-cache"] = params["ref_cache"]
     if params.get("knots"):
         body["knots"] = params["knots"]
+    if params.get("refmod"):
+        body["refmod"] = params["refmod"]
+
+    # Tela 0.6.x advanced render options. The HTTP endpoint maps the same keys
+    # as the CLI flags, so the WebUI can expose them per generation group
+    # without relaunching the persistent serve process.
+    if params.get("prefix_noise_aug") not in (None, ""):
+        body["prefix-noise-aug"] = params["prefix_noise_aug"]
+    if params.get("guidance") not in (None, ""):
+        body["guidance"] = params["guidance"]
+    if params.get("slg") not in (None, ""):
+        body["slg"] = params["slg"]
+    if params.get("dial") not in (None, ""):
+        body["dial"] = params["dial"]
+    if params.get("dials"):
+        body["dials"] = [str(x) for x in params["dials"] if str(x).strip()]
+    if params.get("diff_diffusion") not in (None, ""):
+        body["diff-diffusion"] = params["diff_diffusion"]
+    if params.get("dub"):
+        body["dub"] = hf(params["dub"])
+    if params.get("latent_upscaler"):
+        body["latent-upscaler"] = params["latent_upscaler"]
+    for k_http, k_in in (
+        ("step-cache", "step_cache"), ("step-cache-thresh", "step_cache_thresh"),
+        ("step-cache-alpha", "step_cache_alpha"), ("reuse", "reuse"),
+        ("reuse-blocks", "reuse_blocks"), ("reuse-anchor", "reuse_anchor"),
+        ("reuse-schedule", "reuse_schedule"), ("ref-cache", "ref_cache"),
+        ("swiglu-quant", "swiglu_quant"), ("spark-reblock-reuse", "spark_reblock_reuse"),
+        ("spectral", "spectral"),
+    ):
+        if params.get(k_in) not in (None, ""):
+            body[k_http] = params[k_in]
 
     if params.get("shots"):
         body["shots"] = params["shots"]
@@ -240,7 +295,55 @@ def build_render_payload(params: dict) -> dict:
     for k in ("remake", "control", "controlnet", "facefix", "canvas", "mask", "denoise"):
         if params.get(k) not in (None, ""):
             body[k] = hf(params[k]) if isinstance(params[k], str) else params[k]
+    if params.get("video_codec"):
+        body["video-codec"] = params["video_codec"]
+    if params.get("video_preset"):
+        body["video-preset"] = params["video_preset"]
     return body
+
+
+def build_render_cli_args(body: dict) -> list[str]:
+    """Translate a ``build_render_payload`` body into ``tela render`` flags.
+
+    The HTTP API deliberately denies a few latent-only switches (notably
+    ``--decode=off`` and ``--stop-after-step``), so those jobs must run the
+    official CLI. Most request keys are already the hyphenated CLI flag name;
+    repeated media inputs (``refs``/``extend``) and the ``shots`` JSON need
+    special handling. Values are passed as argv entries, never through a shell.
+    """
+    args: list[str] = []
+
+    def scalar(value) -> str:
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        return str(value)
+
+    for key, value in body.items():
+        if value is None or key in ("preview", "output_dir"):
+            continue
+        flag = "--" + str(key)
+        if key in ("refs", "extend"):
+            # The HTTP body calls these "refs"/"extend", but the CLI flag for
+            # reference media is singular (--ref). Latent jobs run the CLI, so
+            # a literal --refs was rejected as an unknown option.
+            if key == "refs":
+                flag = "--ref"
+            items = value if isinstance(value, (list, tuple)) else [value]
+            for item in items:
+                if item not in (None, ""):
+                    args += [flag, scalar(item)]
+        elif key == "dials":
+            items = value if isinstance(value, (list, tuple)) else [value]
+            for item in items:
+                if item not in (None, ""):
+                    args += ["--dial", scalar(item)]
+        elif key == "shots":
+            args += [flag, json.dumps(value, ensure_ascii=False)]
+        elif key in ("facefix",) and value not in ("", False, "0", "off", "none", "false"):
+            args.append(flag)
+        elif value != "":
+            args += [flag, scalar(value)]
+    return args
 
 
 def build_shot_json(seg: dict) -> dict:

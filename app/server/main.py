@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import mimetypes
 import os
 import queue as pyqueue
+import re
+import subprocess
 import threading
 import time
+import uuid
 import webbrowser
 from pathlib import Path
 from urllib.parse import quote
@@ -136,47 +140,410 @@ def api_models():
     return scan
 
 
+# ------------------------------------------------ official model recipes (tela pull)
+#
+# `tela pull --list` / `tela pull <recipe> --offline` are official Tela 0.6.1
+# maintenance commands. The recipe manifest is small and bundled with the
+# engine, so read it directly for display; actual SHA256 verification and
+# downloads always run through the official CLI in a worker thread.
+
+_PULL_LOCK = threading.Lock()
+_PULL_TASKS: dict[str, dict] = {}
+_PULL_PROCS: dict[str, subprocess.Popen] = {}
+_PULL_ACTIVE: str | None = None
+
+
+def _pull_manifest() -> dict:
+    # Tela supports a custom manifest through TELA_RECIPES; respect it here so
+    # the manager always describes the same recipes the CLI would fetch.
+    override = (os.environ.get("TELA_RECIPES") or "").strip()
+    path = Path(override) if override else config.ENGINE_DIR / "presets" / "recipes.json"
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except Exception as exc:
+        raise HTTPException(500, f"无法读取 Tela 模型配方清单: {exc}") from exc
+    if not isinstance(data.get("recipes"), dict):
+        raise HTTPException(500, "Tela 模型配方清单格式无效")
+    return data
+
+
+def _pull_describe(data: dict) -> list[dict]:
+    """Describe recipes and non-hashing local file status (size check only)."""
+    models_dir = config.BUNDLED_MODELS
+    out: list[dict] = []
+    for name, rec in (data.get("recipes") or {}).items():
+        rec = rec if isinstance(rec, dict) else {}
+        components: list[dict] = []
+        for comp in rec.get("components") or []:
+            comp = comp if isinstance(comp, dict) else {}
+            variants: list[dict] = []
+            for v in comp.get("variants") or []:
+                v = v if isinstance(v, dict) else {}
+                dest = str(v.get("dest") or "")
+                want = int(v.get("bytes") or 0)
+                local_path = models_dir / dest
+                exists = False
+                size = 0
+                try:
+                    if dest and local_path.is_file():
+                        exists = True
+                        size = local_path.stat().st_size
+                except OSError:
+                    exists, size = False, 0
+                variants.append({
+                    "format": v.get("format"),
+                    "bytes": want,
+                    "repo": v.get("repo"),
+                    "path": v.get("path"),
+                    "dest": dest,
+                    "sha256": v.get("sha256"),
+                    "rev": v.get("rev"),
+                    "local": {
+                        "exists": exists,
+                        "bytes": size,
+                        "size_ok": bool(exists and want and size == want),
+                    },
+                })
+            components.append({
+                "name": comp.get("name"),
+                "default": comp.get("default"),
+                "auto": comp.get("auto") or {},
+                "variants": variants,
+            })
+        license_info = rec.get("license") if isinstance(rec.get("license"), dict) else {}
+        out.append({
+            "name": name,
+            "description": rec.get("description") or "",
+            "license": {
+                "name": license_info.get("name") or "",
+                "url": license_info.get("url") or "",
+            },
+            "components": components,
+        })
+    return out
+
+
+def _pull_snapshot(tid: str) -> dict | None:
+    with _PULL_LOCK:
+        task = _PULL_TASKS.get(tid)
+        if not task:
+            return None
+        return {
+            "id": tid,
+            "recipe": task["recipe"],
+            "mode": task["mode"],
+            "quant": dict(task["quant"]),
+            "status": task["status"],
+            "started_at": task["started_at"],
+            "finished_at": task.get("finished_at"),
+            "returncode": task.get("returncode"),
+            "error": task.get("error") or "",
+            "cancel_requested": bool(task.get("cancel_requested")),
+            "command": list(task.get("cmd") or []),
+            "log": list(task.get("log") or []),
+        }
+
+
+def _pull_worker(tid: str, cmd: list[str], env: dict) -> None:
+    global _PULL_ACTIVE
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=str(config.WORKSPACE), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        with _PULL_LOCK:
+            _PULL_PROCS[tid] = proc
+            task = _PULL_TASKS.get(tid)
+            cancel_now = bool(task and task.get("cancel_requested"))
+        if cancel_now:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if proc.stdout is not None:
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                if not line:
+                    continue
+                with _PULL_LOCK:
+                    task = _PULL_TASKS.get(tid)
+                    if task is not None:
+                        task["log"].append(line[:2000])
+                        if len(task["log"]) > 2000:
+                            del task["log"][:len(task["log"]) - 2000]
+        rc = proc.wait()
+        with _PULL_LOCK:
+            task = _PULL_TASKS.get(tid)
+            if task is not None:
+                task["returncode"] = rc
+                task["finished_at"] = time.time()
+                if task.get("cancel_requested"):
+                    task["status"] = "cancelled"
+                    task["error"] = "已取消"
+                elif rc == 0:
+                    task["status"] = "done"
+                    task["error"] = ""
+                else:
+                    task["status"] = "error"
+                    task["error"] = f"tela pull 退出码 {rc}"
+    except Exception as exc:
+        with _PULL_LOCK:
+            task = _PULL_TASKS.get(tid)
+            if task is not None and task.get("status") == "running":
+                task["status"] = "error"
+                task["error"] = f"无法运行 tela pull: {exc}"
+                task["finished_at"] = time.time()
+    finally:
+        with _PULL_LOCK:
+            _PULL_PROCS.pop(tid, None)
+            if _PULL_ACTIVE == tid:
+                _PULL_ACTIVE = None
+
+
+def _pull_start(body: dict, offline: bool) -> dict:
+    global _PULL_ACTIVE
+    data = _pull_manifest()
+    name = str(body.get("recipe") or "").strip()
+    recipes = data.get("recipes") or {}
+    if not name or name not in recipes:
+        raise HTTPException(404, f"未知的 Tela 模型配方: {name}")
+    rec = recipes[name] if isinstance(recipes[name], dict) else {}
+    quant_raw = body.get("quant") or {}
+    if not isinstance(quant_raw, dict):
+        raise HTTPException(400, "quant 必须是 {组件: 格式} 对象")
+    components = rec.get("components") or []
+    comp_names = {str(c.get("name")) for c in components if isinstance(c, dict)}
+    unknown = [str(k) for k in quant_raw if str(k) not in comp_names]
+    if unknown:
+        raise HTTPException(400, f"未知模型组件: {', '.join(unknown)}")
+    selection: dict[str, str] = {}
+    for comp in components:
+        if not isinstance(comp, dict):
+            continue
+        cname = str(comp.get("name") or "")
+        fmts = {str(v.get("format")) for v in (comp.get("variants") or []) if isinstance(v, dict)}
+        fmt = str(quant_raw.get(cname) or comp.get("default") or "")
+        if fmt not in fmts:
+            raise HTTPException(400, f"组件 {cname} 不支持格式 {fmt}（可选: {', '.join(sorted(fmts))}）")
+        selection[cname] = fmt
+    if not offline and body.get("confirm") is not True:
+        raise HTTPException(400, "下载会写入模型目录并可能占用数十 GB，需要 confirm=true 明确确认")
+    with _PULL_LOCK:
+        if _PULL_ACTIVE:
+            raise HTTPException(409, "已有模型校验或下载任务在运行，请等待完成或先取消")
+        tid = uuid.uuid4().hex[:10]
+        cmd = [str(config.ENGINE_EXE), "pull", name, "--yes", "--models", str(config.BUNDLED_MODELS)]
+        for cname, fmt in selection.items():
+            cmd += ["--quant", f"{cname}={fmt}"]
+        if offline:
+            cmd.append("--offline")
+        env = config.engine_env()
+        if offline:
+            env["TELA_OFFLINE"] = "1"
+        _PULL_TASKS[tid] = {
+            "recipe": name,
+            "mode": "verify" if offline else "fetch",
+            "quant": selection,
+            "status": "running",
+            "started_at": time.time(),
+            "finished_at": None,
+            "returncode": None,
+            "error": "",
+            "cancel_requested": False,
+            "cmd": cmd,
+            "log": [],
+        }
+        _PULL_ACTIVE = tid
+        threading.Thread(target=_pull_worker, args=(tid, cmd, env), daemon=True,
+                         name=f"tela-pull-{tid}").start()
+    return _pull_snapshot(tid) or {}
+
+
+@app.get("/api/models/pull")
+def api_models_pull():
+    data = _pull_manifest()
+    with _PULL_LOCK:
+        active_id = _PULL_ACTIVE
+    return {
+        "models_dir": str(config.BUNDLED_MODELS),
+        "recipes": _pull_describe(data),
+        "active_task": _pull_snapshot(active_id) if active_id else None,
+    }
+
+
+@app.post("/api/models/pull/verify")
+def api_models_pull_verify(body: dict):
+    return _pull_start(body or {}, offline=True)
+
+
+@app.post("/api/models/pull/fetch")
+def api_models_pull_fetch(body: dict):
+    return _pull_start(body or {}, offline=False)
+
+
+@app.get("/api/models/pull/task/{tid}")
+def api_models_pull_task(tid: str):
+    snap = _pull_snapshot(tid)
+    if not snap:
+        raise HTTPException(404, f"未找到模型任务: {tid}")
+    return snap
+
+
+@app.post("/api/models/pull/cancel")
+def api_models_pull_cancel(body: dict):
+    tid = str((body or {}).get("id") or "")
+    with _PULL_LOCK:
+        task = _PULL_TASKS.get(tid)
+        if not task:
+            raise HTTPException(404, f"未找到模型任务: {tid}")
+        if task.get("status") == "running":
+            task["cancel_requested"] = True
+            proc = _PULL_PROCS.get(tid)
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+    return _pull_snapshot(tid) or {}
+
+
+# ------------------------------------------------------- official quantize (tela quantize)
+
+_QUANTIZE_FORMATS = ("int4", "nvfp4")
+
+
+def _quantize_base_name(src: Path) -> str:
+    if src.name.lower() == "model.safetensors" and src.parent.parent.name.lower() == "text_encoders":
+        base = src.parent.name
+    else:
+        base = src.stem
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
+    return base or "quantized"
+
+
+def _quantize_suggested_name(src: Path, out_dir: Path, fmt: str) -> str:
+    base = _quantize_base_name(src)
+    name = f"{base}_{fmt}.safetensors"
+    n = 2
+    while (out_dir / name).exists():
+        name = f"{base}_{fmt}_{n}.safetensors"
+        n += 1
+    return name
+
+
+@app.get("/api/models/quantize")
+def api_models_quantize_options():
+    """List raw checkpoints that `tela quantize` can bake, plus suggested outputs."""
+    models_dir = config.BUNDLED_MODELS
+    sources: list[dict] = []
+    for kind, folder in (("diffusion", "diffusion_models"), ("text_encoder", "text_encoders")):
+        root = models_dir / folder
+        if not root.is_dir():
+            continue
+        try:
+            candidates = sorted(root.rglob("*.safetensors"))
+        except OSError:
+            continue
+        for p in candidates:
+            if not p.is_file():
+                continue
+            low = p.name.lower()
+            if re.match(r".*-\d{5}-of-\d{5}\.safetensors$", low):
+                continue
+            if any(tok in low for tok in ("_int4", "-int4", "nvfp4", "w4a8", "w4a4")):
+                continue
+            try:
+                size = p.stat().st_size
+                rel = p.relative_to(models_dir).as_posix()
+            except (OSError, ValueError):
+                continue
+            sources.append({
+                "path": str(p),
+                "name": p.name,
+                "rel": rel,
+                "kind": kind,
+                "bytes": size,
+                "output_dir": str(root),
+                "suggestions": {fmt: _quantize_suggested_name(p, root, fmt) for fmt in _QUANTIZE_FORMATS},
+            })
+    return {
+        "models_dir": str(models_dir),
+        "formats": list(_QUANTIZE_FORMATS),
+        "sources": sources,
+        "hessians": jobs.list_hessian_captures(),
+    }
+
+
+@app.get("/api/refmods")
+def api_refmods():
+    """List native Tela RefMods from the writable bundle and the ComfyUI fallback."""
+    cfg = config.load_config()
+    items: list[dict] = []
+    seen: set[str] = set()
+    dirs = [config.BUNDLED_MODELS / "refmods"]
+    comfy = str(cfg.get("comfyui_models_dir") or "")
+    if comfy:
+        dirs.append(Path(comfy) / "refmods")
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.safetensors")):
+            if p.stem in seen:
+                continue
+            seen.add(p.stem)
+            meta = {}
+            side = p.with_suffix(".json")
+            if side.is_file():
+                try:
+                    meta = json.loads(side.read_text("utf-8"))
+                except (OSError, ValueError):
+                    meta = {}
+            items.append({
+                "id": p.stem,
+                "name": meta.get("name") or p.stem,
+                "concept": meta.get("concept") or "",
+                "description": meta.get("description") or "",
+                "retention": meta.get("retention") or "",
+                "dtype": meta.get("dtype") or "",
+                "size": meta.get("size") or "",
+                "mask": meta.get("mask") or "",
+                "path": str(p).replace("\\", "/"),
+                "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+            })
+    return {"items": items}
+
+
 @app.get("/api/upscale/models")
 def api_upscale_models():
     """Check the shipped Tela upscalers and their matching VAEs before offering
     them in the Project Studio comparison dialog."""
     cfg = config.load_config()
-    roots = []
-    for p in (cfg.get("comfyui_models_dir"), config.BUNDLED_MODELS):
-        try:
-            rp = Path(p).resolve()
-            if rp.is_dir() and rp not in roots:
-                roots.append(rp)
-        except (OSError, TypeError):
-            pass
-
-    def first_file(sub, token):
-        hits = []
-        for root in roots:
-            d = root / sub
-            if d.is_dir():
-                hits += [f for f in d.glob("*.safetensors") if token in f.name.lower()]
-        return sorted(hits, key=lambda f: f.name.lower())[0] if hits else None
-
     specs = [
-        ("relayvsr", "RelayVSR x2", "relayvsr", "RelayVSR x4（未随包提供）"),
-        ("seedvr2", "SeedVR2 3B", "seedvr2", "SeedVR2 7B（未随包提供）"),
+        ("relayvsr", "RelayVSR x2"),
+        ("relayvsr-x4", "RelayVSR x4"),
+        ("seedvr2", "SeedVR2 3B"),
+        ("seedvr2-7b", "SeedVR2 7B"),
     ]
     items = []
-    for value, label, token, missing_note in specs:
-        model = first_file("upscale_models", token)
-        vae = first_file("vae", token)
+    missing_variants = []
+    for value, label in specs:
+        model, vae = ffmpeg_ops.find_upscale_assets(value, cfg.get("comfyui_models_dir", ""))
         model_ok = bool(model and model.is_file() and model.stat().st_size > 1024 * 1024)
         vae_ok = bool(vae and vae.is_file() and vae.stat().st_size > 1024 * 1024)
+        ready = model_ok and vae_ok
+        if not ready:
+            missing_variants.append(label)
         items.append({
-            "value": value, "label": label, "ready": model_ok and vae_ok,
+            "value": value, "label": label, "ready": ready,
             "model_ok": model_ok, "vae_ok": vae_ok,
             "model_file": model.name if model else "",
             "vae_file": vae.name if vae else "",
             "model_mb": round(model.stat().st_size / 1048576) if model_ok else 0,
-            "missing_note": missing_note,
+            "missing_note": "" if ready else f"{label}（模型或配套 VAE 未就绪）",
         })
-    return {"items": items, "missing_variants": ["relayvsr-x4", "seedvr2-7b"]}
+    return {"items": items, "missing_variants": missing_variants}
 
 
 # ------------------------------------------------------------------ system
@@ -465,6 +832,63 @@ def api_project_merged(pid: str):
     return {"items": items, "outdir": str(default_dir).replace("\\", "/")}
 
 
+@app.get("/api/projects/{pid}/latents")
+def api_project_latents(pid: str):
+    """List project latent files and Ccc early-stop handoff metadata."""
+    if not projects.get(pid):
+        raise HTTPException(404, "project not found")
+    return {"items": jobs.list_latents(pid)}
+
+
+@app.get("/api/projects/{pid}/requests")
+def api_project_requests(pid: str):
+    """List Ccc Request snapshots (`--save-request`) for a project."""
+    if not projects.get(pid):
+        raise HTTPException(404, "project not found")
+    return {"items": jobs.list_requests(pid)}
+
+
+@app.get("/api/projects/{pid}/images")
+def api_project_images(pid: str):
+    """List generated stills in the project's images/ folder."""
+    if not projects.get(pid):
+        raise HTTPException(404, "project not found")
+    from urllib.parse import quote
+    folder = projects._folder(pid) / "images"
+    if not folder.is_dir():
+        return {"items": []}
+    norm = lambda p: str(Path(p).resolve()).replace("\\", "/").lower()
+    titles = {}
+    for j in jobs.list_jobs():
+        if j.get("status") != "done" or not j.get("output_path"):
+            continue
+        pp = j.get("params") or {}
+        if pp.get("project_id") == pid or pp.get("output_project_id") == pid:
+            for out_path in (j.get("outputs") or [j["output_path"]]):
+                if out_path:
+                    titles[norm(out_path)] = j.get("title") or titles.get(norm(out_path), "")
+    items = []
+    for f in folder.iterdir():
+        if not f.is_file() or f.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+            continue
+        try:
+            fp = f.resolve()
+            st = fp.stat()
+            rel = fp.relative_to(config.PROJECTS_DIR.resolve()).as_posix()
+        except (OSError, ValueError):
+            continue
+        items.append({
+            "name": f.name,
+            "title": titles.get(norm(fp)) or f.stem,
+            "path": str(fp).replace("\\", "/"),
+            "url": "/pmedia/" + quote(rel),
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+        })
+    items.sort(key=lambda x: x.get("mtime") or 0, reverse=True)
+    return {"items": items}
+
+
 @app.get("/api/projects/{pid}/works")
 def api_project_works(pid: str):
     """Project work library for the merge picker: generated videos + merged MP4s.
@@ -484,7 +908,9 @@ def api_project_works(pid: str):
             continue
         pp = j.get("params") or {}
         if pp.get("project_id") == pid or pp.get("output_project_id") == pid:
-            titles[norm(j["output_path"])] = j.get("title") or titles.get(norm(j["output_path"]), "")
+            for out_path in (j.get("outputs") or [j["output_path"]]):
+                if out_path:
+                    titles[norm(out_path)] = j.get("title") or titles.get(norm(out_path), "")
     items = []
     for kind, sub in (("generated", "videos"), ("merged", "merged")):
         d = projects.asset_dir(pid, sub)
@@ -805,11 +1231,25 @@ def api_job_create(body: dict):
     if jtype == "render":
         if not params.get("prompt") and not params.get("shots"):
             raise HTTPException(400, "render job needs a prompt or shots")
+        if params.get("tela_from_source"):
+            source = str(params.get("tela_from_source") or "")
+            if not source or not Path(source).is_file():
+                raise HTTPException(400, f"metadata source missing: {source}")
+            if Path(source).suffix.lower() not in (".mp4", ".json"):
+                raise HTTPException(400, "视频元数据源必须是带 Tela metadata 的 .mp4 或 RenderSpec .json 侧车")
         if not title:
             p0 = params.get("prompt", "")
             title = (p0[:24] + "…") if len(p0) > 24 else (p0 or "整链渲染")
     elif jtype == "image":
-        if not params.get("prompt"):
+        if params.get("tela_from_source"):
+            source = str(params.get("tela_from_source") or "")
+            if not source or not Path(source).is_file():
+                raise HTTPException(400, f"metadata source missing: {source}")
+            if Path(source).suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".json"):
+                raise HTTPException(400, "图片元数据源必须是带 Tela metadata 的 .png/.jpg/.jpeg/.webp 或 RenderSpec .json 侧车")
+            if params.get("tela_from_frames") not in (None, ""):
+                raise HTTPException(400, "图片元数据再创作不支持帧数覆盖")
+        elif not params.get("prompt"):
             raise HTTPException(400, "image job needs a prompt")
         if not title:
             title = (params["prompt"][:24] + "…") if len(params["prompt"]) > 24 else "图片生成"
@@ -836,9 +1276,277 @@ def api_job_create(body: dict):
                 raise HTTPException(400, f"chain step {k + 1} needs a prompt")
         if not title:
             title = f"一键生成 {len(steps)} 组"
+    elif jtype == "refmod":
+        sources = params.get("sources") or []
+        if not sources:
+            raise HTTPException(400, "refmod job needs at least one source")
+        for src in sources:
+            sp = src.get("path") if isinstance(src, dict) else src
+            if not sp or not Path(str(sp)).is_file():
+                raise HTTPException(400, f"refmod source missing: {sp}")
+        mask = str(params.get("mask") or "").strip()
+        if mask and not Path(mask).is_file():
+            raise HTTPException(400, f"refmod mask missing: {mask}")
+        if not title:
+            title = f"RefMod · {params.get('name') or params.get('refmod_name') or ''}".strip(" ·")
+    elif jtype == "quantize":
+        source = str(params.get("quantize_source") or "").strip()
+        src = Path(source)
+        if not source or not src.is_file():
+            raise HTTPException(400, f"quantize source missing: {source}")
+        if src.suffix.lower() != ".safetensors":
+            raise HTTPException(400, "quantize source must be a .safetensors file")
+        fmt = str(params.get("quantize_format") or "").lower()
+        if fmt not in _QUANTIZE_FORMATS:
+            raise HTTPException(400, f"quantize format must be int4 or nvfp4: {fmt}")
+        allowed_dirs = {
+            (config.BUNDLED_MODELS / "text_encoders").resolve(),
+            (config.BUNDLED_MODELS / "diffusion_models").resolve(),
+        }
+        try:
+            out_dir = Path(str(params.get("quantize_output_dir") or "")).resolve()
+        except Exception as exc:
+            raise HTTPException(400, f"quantize output dir invalid: {exc}") from exc
+        if out_dir not in allowed_dirs:
+            raise HTTPException(400, "量化输出目录必须是 models/text_encoders 或 models/diffusion_models")
+        name = str(params.get("quantize_output_name") or "").strip()
+        if not name:
+            name = _quantize_suggested_name(src, out_dir, fmt)
+        if not re.match(r"^[A-Za-z0-9._-]+\.safetensors$", name):
+            raise HTTPException(400, "量化输出文件名只允许字母、数字、点、下划线、连字符，并以 .safetensors 结尾")
+        target = out_dir / name
+        if target.exists():
+            raise HTTPException(409, f"量化输出文件已存在: {target.name}")
+        for old_job in jobs.list_jobs():
+            if old_job.get("type") != "quantize" or old_job.get("status") not in ("queued", "running", "postprocess"):
+                continue
+            old_p = old_job.get("params") or {}
+            if old_p.get("quantize_output_name") != name:
+                continue
+            try:
+                old_dir = Path(str(old_p.get("quantize_output_dir") or "")).resolve()
+            except Exception:
+                continue
+            if old_dir == out_dir:
+                raise HTTPException(409, f"已有相同输出文件的量化任务在队列中: {name}")
+        had = str(params.get("quantize_hadamard") or "").strip().lower()
+        if had and had not in ("none", "16"):
+            raise HTTPException(400, "quantize hadamard 只能是 none 或 16")
+        if had:
+            params["quantize_hadamard"] = had
+        av = params.get("quantize_av_lambda")
+        if av not in (None, ""):
+            try:
+                avf = float(av)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(400, "quantize av-lambda 需要是数字") from exc
+            if not math.isfinite(avf) or avf < 0:
+                raise HTTPException(400, "quantize av-lambda 需要是非负有限数字")
+            params["quantize_av_lambda"] = avf
+        keep = str(params.get("quantize_keep_int8_blocks") or "").strip()
+        if keep and not re.match(r"^\d+(?:,\d+)*$", keep):
+            raise HTTPException(400, "keep-int8-blocks 需要是逗号分隔的块编号，例如 0,3,7")
+        if keep:
+            params["quantize_keep_int8_blocks"] = keep
+        for key, label, want_dir in (("quantize_act_scales", "act-scales", False),
+                                     ("quantize_hessians", "hessians", True)):
+            raw = str(params.get(key) or "").strip()
+            if raw:
+                qp = Path(raw)
+                if want_dir and not qp.is_dir():
+                    raise HTTPException(400, f"{label} 目录不存在: {raw}")
+                if not want_dir and not qp.is_file():
+                    raise HTTPException(400, f"{label} 文件不存在: {raw}")
+                params[key] = str(qp)
+                if want_dir:
+                    if not jobs._hessian_manifest_groups(qp):
+                        raise HTTPException(400, f"hessians 目录没有完整 manifest: {raw}")
+                    side = qp / "ccc-hessian.json"
+                    if side.is_file():
+                        try:
+                            hmeta = json.loads(side.read_text("utf-8"))
+                        except (OSError, ValueError) as exc:
+                            raise HTTPException(400, f"hessian 侧车无法读取: {raw}") from exc
+                        hsrc = str((hmeta or {}).get("source") or "").strip()
+                        if hsrc:
+                            try:
+                                same = os.path.normcase(str(Path(hsrc).resolve())) == os.path.normcase(str(src.resolve()))
+                            except OSError:
+                                same = False
+                            if not same:
+                                raise HTTPException(
+                                    400,
+                                    "hessian 必须来自当前量化源 checkpoint（不允许跨微调/模型迁移校准数据）",
+                                )
+        lora = str(params.get("quantize_lora") or "").strip()
+        if lora:
+            params["quantize_lora"] = lora
+        params["quantize_source"] = str(src)
+        params["quantize_format"] = fmt
+        params["quantize_output_dir"] = str(out_dir)
+        params["quantize_output_name"] = name
+        params.pop("output_dir", None)
+        if not title:
+            title = f"量化烘焙 · {src.name} → {name}"
+    elif jtype == "hessian":
+        source = str(params.get("hessian_source") or "").strip()
+        src = Path(source)
+        if not source or not src.is_file():
+            raise HTTPException(400, f"hessian source missing: {source}")
+        if src.suffix.lower() != ".safetensors":
+            raise HTTPException(400, "hessian source must be a .safetensors file")
+        try:
+            spec = jobs.hessian_source_profile(src)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        raw_prompts = params.get("hessian_prompts")
+        if isinstance(raw_prompts, (list, tuple)) and raw_prompts:
+            prompts = [str(p or "").strip() for p in raw_prompts]
+        else:
+            prompts = [str(params.get("hessian_prompt") or "").strip()]
+        prompts = [p for p in prompts if p]
+        if not prompts:
+            raise HTTPException(400, "hessian capture needs at least one prompt")
+        if len(prompts) > 16:
+            raise HTTPException(400, "hessian capture supports at most 16 prompts per job")
+        if any(p.startswith("@") for p in prompts):
+            raise HTTPException(400, "hessian prompt 不能以 @ 开头（Tela 会当作 prompt 文件）")
+        prompt = prompts[0]
+        try:
+            hessian_steps = int(params.get("hessian_steps") or spec["steps"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "hessian steps 需要是整数") from exc
+        if hessian_steps < 1 or hessian_steps > spec["steps"]:
+            raise HTTPException(400, f"hessian steps 需在 1..{spec['steps']} 之间")
+        size = str(params.get("hessian_size") or ("1024x1024" if spec["kind"] == "image" else "768x768")).strip()
+        if not re.match(r"^(?:\d+x\d+|\d+(?:\.\d+)?mp)$", size, re.I):
+            raise HTTPException(400, "hessian size 需为 WxH（32 的倍数）或 Xmp")
+        if "x" in size.lower() and "mp" not in size.lower():
+            try:
+                w, h = (int(v) for v in size.lower().split("x", 1))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(400, "hessian size WxH 无效") from exc
+            if w < 320 or h < 320 or w % 32 or h % 32:
+                raise HTTPException(400, "hessian size 的宽高需 ≥320 且为 32 的倍数")
+        if spec["kind"] == "image":
+            frames = 1
+        else:
+            try:
+                frames = int(params.get("hessian_frames") or spec["frames"])
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(400, "hessian frames 需要是整数") from exc
+            if frames < 1 or frames > 121:
+                raise HTTPException(400, "hessian frames 需在 1..121 之间")
+        try:
+            seed = int(params.get("hessian_seed", -1))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "hessian seed 需要是整数") from exc
+        if seed != -1 and seed < 1:
+            raise HTTPException(400, "hessian seed 需为 >=1 的固定种子或 -1 随机")
+        params["hessian_source"] = str(src.resolve())
+        params["hessian_prompt"] = prompt
+        params["hessian_prompts"] = prompts
+        params["hessian_steps"] = hessian_steps
+        params["hessian_size"] = size
+        params["hessian_seed"] = seed
+        params["hessian_frames"] = frames
+        params.pop("output_dir", None)
+        if not title:
+            title = (f"Hessian 采集 · {len(prompts)} 条 · {src.name}" if len(prompts) > 1
+                     else f"Hessian 采集 · {src.name}")
+    elif jtype == "guides":
+        pid = str(params.get("project_id") or "").strip()
+        if not pid or not projects.get(pid):
+            raise HTTPException(400, "批量 Guide 需要有效的项目 ID（输出写入项目 videos/）")
+        raw_guides = params.get("batch_guides") or []
+        if not isinstance(raw_guides, (list, tuple)) or not raw_guides:
+            raise HTTPException(400, "批量 Guide 至少需要一个 guide 视频")
+        guides: list[str] = []
+        seen: set[str] = set()
+        for raw in raw_guides:
+            p = Path(str(raw))
+            if not p.is_file():
+                raise HTTPException(400, f"Guide 视频不存在: {raw}")
+            if p.suffix.lower() not in jobs._BATCH_VIDEO_EXTS:
+                raise HTTPException(400, f"Guide 必须是视频文件: {p.name}")
+            key = str(p.resolve()).lower()
+            if key not in seen:
+                seen.add(key)
+                guides.append(str(p.resolve()))
+        params["project_id"] = pid
+        params["batch_guides"] = guides
+        if not params.get("prompt"):
+            raise HTTPException(400, "批量 Guide 需要提示词")
+        err = jobs.validate_batch_guides_params(params)
+        if err:
+            raise HTTPException(400, err)
+        params["preview"] = "off"
+        params.pop("output_dir", None)
+        if not title:
+            title = f"批量 Guide · {len(guides)} 个视频"
+    elif jtype == "latent":
+        mode = str(params.get("latent_mode") or "export").strip().lower()
+        if mode not in ("export", "stop", "resume", "decode", "request"):
+            raise HTTPException(400, f"unknown latent mode: {mode}")
+        if mode in ("export", "stop"):
+            if not params.get("prompt"):
+                raise HTTPException(400, "latent export needs a prompt")
+            if not title:
+                title = ("导出完整 latent" if mode == "export" else "早停 latent") + " · " + str(params.get("prompt"))[:20]
+        elif mode == "request":
+            rp = str(params.get("request_path") or "")
+            if not rp or not Path(rp).is_file():
+                raise HTTPException(400, f"request source missing: {rp}")
+            if Path(rp).suffix.lower() != ".safetensors":
+                raise HTTPException(400, "request source must be a .safetensors file")
+            if not title:
+                title = "Request 重采样 · " + Path(rp).stem
+        else:
+            lp = str(params.get("latent_path") or "")
+            if not lp or not Path(lp).is_file():
+                raise HTTPException(400, f"latent source missing: {lp}")
+            if Path(lp).suffix.lower() != ".safetensors":
+                raise HTTPException(400, "latent source must be a .safetensors file")
+            if not title:
+                title = ("续跑 latent" if mode == "resume" else "解码 latent") + " · " + Path(lp).stem
     else:
         raise HTTPException(400, f"unknown job type: {jtype}")
     return jobs.create_job(jtype, title, params)
+
+
+@app.post("/api/tela_from/inspect")
+def api_tela_from_inspect(body: dict):
+    """Validate a Tela metadata file (video/image/JSON sidecar) and return its RenderSpec."""
+    source = str(body.get("path") or "")
+    p = Path(source)
+    if not source or not p.is_file():
+        raise HTTPException(404, f"metadata source missing: {source}")
+    if p.suffix.lower() not in (".mp4", ".png", ".jpg", ".jpeg", ".webp", ".json"):
+        raise HTTPException(400, "目前支持带 Tela metadata 的 .mp4/.png/.jpg/.jpeg/.webp 或 RenderSpec .json 侧车")
+    cfg = config.load_config()
+    cmd = [str(config.ENGINE_EXE), "render", "--from", str(p), "--dry-run"]
+    try:
+        r = subprocess.run(
+            cmd, cwd=str(config.WORKSPACE), env=config.engine_env(cfg),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(400, f"Tela 读取元数据超时: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(400, f"无法运行 Tela 读取元数据: {exc}") from exc
+    out = r.stdout or ""
+    if r.returncode != 0:
+        detail = ((r.stderr or "") + "\n" + out).strip()[-1200:]
+        raise HTTPException(400, f"Tela 无法读取元数据（rc={r.returncode}）: {detail}")
+    a, b = out.find("{"), out.rfind("}")
+    if a < 0 or b <= a:
+        raise HTTPException(400, f"Tela dry-run 没有返回 JSON: {out[-800:]}")
+    try:
+        spec = json.loads(out[a:b + 1])
+    except Exception as exc:
+        raise HTTPException(400, f"Tela dry-run JSON 解析失败: {exc}") from exc
+    return {"spec": spec}
 
 
 @app.get("/api/jobs/{jid}")
@@ -1042,7 +1750,7 @@ def api_prepare_ref(body: dict):
 @app.post("/api/open_folder")
 def api_open_folder(body: dict):
     """Reveal a file (or open a folder) in Windows Explorer.
-    body: {path} 或 {project_asset: [pid, kind]}（kind = refs|inbox|videos|merged，
+    body: {path} 或 {project_asset: [pid, kind]}（kind = refs|inbox|videos|merged|latents|requests|images，
     目录不存在时自动创建——用于"打开各组/合并输出文件夹"按钮）。"""
     import subprocess
     asset = body.get("project_asset")
@@ -1051,7 +1759,7 @@ def api_open_folder(body: dict):
         doc = projects.get(pid)
         if not doc:
             raise HTTPException(404, "project not found")
-        if kind not in ("refs", "inbox", "videos", "merged", "upscaled"):
+        if kind not in ("refs", "inbox", "videos", "merged", "upscaled", "latents", "images", "requests"):
             raise HTTPException(400, "bad asset kind")
         p = projects.asset_dir(pid, kind)   # 不存在则创建
     else:

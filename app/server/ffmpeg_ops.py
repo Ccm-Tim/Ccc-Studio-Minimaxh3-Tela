@@ -727,31 +727,129 @@ def merge_clips(clips: list[MergeClip], dst: str, base_cfg: dict | None = None,
 # ---------------------------------------------------------------- upscale
 
 _UPSCALER_PRESET = {
-    "relayvsr": None, "relayvsr-x2": None, "relayvsr-x4": None,
-    "seedvr2": None, "seedvr2-7b": None,
+    "relayvsr": ("relayvsr", "x2"),
+    "relayvsr-x2": ("relayvsr", "x2"),
+    "relayvsr-x4": ("relayvsr", "x4"),
+    "seedvr2": ("seedvr2", "3b"),
+    "seedvr2-3b": ("seedvr2", "3b"),
+    "seedvr2-7b": ("seedvr2", "7b"),
 }
 
 
-def resolve_upscaler(name_or_path: str, models_dir: str) -> str:
-    """Map a preset name to an explicit local checkpoint if one exists.
+def _upscaler_roots(models_dir: str) -> list[Path]:
+    from . import config as _cfg
+    roots: list[Path] = []
+    for p in (_cfg.BUNDLED_MODELS, models_dir):
+        if not p:
+            continue
+        try:
+            rp = Path(p).resolve()
+        except OSError:
+            continue
+        if rp.is_dir() and rp not in roots:
+            roots.append(rp)
+    return roots
 
-    Search order: bundled models/upscale_models -> ComfyUI upscale_models ->
-    ComfyUI diffusion_models/unet (community placement) -> tela auto-resolve.
-    """
-    low = name_or_path.lower()
-    if low in _UPSCALER_PRESET and not name_or_path.endswith(".safetensors"):
-        fam = "relayvsr" if "relayvsr" in low else "seedvr2"
-        from . import config as _cfg
-        roots = [_cfg.BUNDLED_MODELS, Path(models_dir)]
-        for root in roots:
-            for sub in ("upscale_models", "diffusion_models", "unet"):
-                d = root / sub
-                hits = sorted(d.rglob("*.safetensors")) if d.is_dir() else []
-                hits = [h for h in hits if fam in h.name.lower()]
-                if hits:
-                    return str(hits[0])
+
+def _pick_upscaler_model(family: str, variant: str, roots: list[Path]):
+    if family == "relayvsr":
+        if variant == "x4":
+            prefs = [
+                "relayvsr_x4_int8_convrot.safetensors",
+                "relayvsr_x4_lightx2v_int8_convrot.safetensors",
+                "relayvsr_x4_lightx2v_bf16.safetensors",
+                "relayvsr_x4_lightx2v_fp16.safetensors",
+            ]
+        else:
+            prefs = [
+                "relayvsr_x2_lightx2v_int8_convrot.safetensors",
+                "relayvsr_x2_lightx2v_bf16.safetensors",
+                "relayvsr_x2_lightx2v_fp16.safetensors",
+                "relayvsr_x2_int8_convrot.safetensors",
+            ]
+    else:
+        quants = [
+            "sharp_int8_convrot", "int8_convrot",
+            "sharp_fp8_e4m3fn", "fp8_e4m3fn",
+            "sharp_nvfp4", "nvfp4",
+            "sharp_fp16", "fp16",
+        ]
+        prefs = [f"seedvr2_{variant}_{q}.safetensors" for q in quants]
+        prefs += [f"seedvr2_ema_{variant}_{q}.safetensors" for q in quants]
+    files: list[Path] = []
+    for root in roots:
+        for sub in ("upscale_models", "diffusion_models", "unet"):
+            d = root / sub
+            if d.is_dir():
+                files += sorted(d.rglob("*.safetensors"))
+    by_name: dict[str, Path] = {}
+    for f in files:
+        by_name.setdefault(f.name.lower(), f)
+    for name in prefs:
+        f = by_name.get(name.lower())
+        if f is not None:
+            return f
+    for f in files:
+        n = f.name.lower()
+        if family in n and variant in n and "vae" not in n and "flash" not in n:
+            return f
+    return None
+
+
+def _pick_upscaler_vae(family: str, variant: str, roots: list[Path]):
+    if family == "relayvsr":
+        prefs = [
+            f"relayvsr_flash_vae_{variant}_fp32.safetensors",
+            f"relayvsr_flash_vae_{variant}_bf16.safetensors",
+            f"relayvsr_flash_vae_{variant}_fp16.safetensors",
+        ]
+    else:
+        prefs = [
+            "seedvr2_ema_vae_fp16.safetensors",
+            "seedvr2_ema_vae_bf16.safetensors",
+            "seedvr2_ema_vae_fp32.safetensors",
+        ]
+    for root in roots:
+        d = root / "vae"
+        if not d.is_dir():
+            continue
+        for name in prefs:
+            f = d / name
+            if f.is_file():
+                return f
+        for f in sorted(d.glob("*.safetensors")):
+            n = f.name.lower()
+            if family in n and "vae" in n and (family != "relayvsr" or variant in n):
+                return f
+    return None
+
+
+def find_upscale_assets(name: str, models_dir: str):
+    """Resolve an upscaler preset to (model_path, vae_path); either may be None."""
+    preset = _UPSCALER_PRESET.get(str(name or "").lower())
+    if not preset:
+        return None, None
+    family, variant = preset
+    roots = _upscaler_roots(models_dir)
+    return _pick_upscaler_model(family, variant, roots), _pick_upscaler_vae(family, variant, roots)
+
+
+def resolve_upscaler(name_or_path: str, models_dir: str) -> str:
+    """Map a preset name (optionally with :modifiers) to an explicit local
+    checkpoint. Search order: bundled models -> ComfyUI models -> tela
+    auto-resolve. Modifiers are preserved and appended to the chosen path."""
+    if not name_or_path or name_or_path.lower().endswith(".safetensors") or ".safetensors:" in name_or_path.lower():
+        return name_or_path
+    base, sep, mods = name_or_path.partition(":")
+    preset = _UPSCALER_PRESET.get(base.lower())
+    if not preset:
+        return name_or_path  # let tela auto-resolve / reject unknown names
+    family, variant = preset
+    roots = _upscaler_roots(models_dir)
+    model = _pick_upscaler_model(family, variant, roots)
+    if model is None:
         return name_or_path  # let tela auto-resolve (may auto-download)
-    return name_or_path
+    return str(model) + (sep + mods if sep else "")
 
 
 def run_upscale(engine_exe: str, src: str, dst: str, upscaler: str,

@@ -7,7 +7,7 @@
 <script>
 (function(){try{var p=JSON.parse(localStorage.getItem('ccc.studio.prefs.v1')||'{}');var th=p.theme||'dark';var light=th==='light'||(th==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches);document.documentElement.dataset.theme=light?'light':'dark';var fs=Number(p.fontSize)||14;if(fs<12||fs>20)fs=14;document.documentElement.style.setProperty('--ui-scale',String(fs/14));if(p.lang==='en')document.documentElement.lang='en';}catch(e){}})();
 </script>
-<link rel="stylesheet" href="css/style.css?v=38">
+<link rel="stylesheet" href="css/style.css?v=46">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
 </head>
 <body>
@@ -21,6 +21,8 @@
   </label>
   <button id="btn-queue" class="btn small ghost">队列</button>
   <button id="btn-upscale" class="btn small ghost" title="超分对比 — RelayVSR / SeedVR2">🔬 超分对比</button>
+  <button id="btn-refmod" class="btn small ghost" title="Tela 原生 RefMod：烘焙并管理可复用参考潜变量">🧩 RefMod</button>
+  <button id="btn-model-pull" class="btn small ghost" title="Tela 官方模型配方：查看 tela pull --list、本地安装状态、离线 SHA256 校验与补齐缺失">📦 模型配方</button>
   <div class="perf" id="perf-strip">
     <span class="pchip" id="pf-cpu">CPU <b>–</b></span>
     <span class="pchip" id="pf-ram">内存 <b>–</b></span>
@@ -41,6 +43,6 @@
 
 <div id="toasts"></div>
 <div id="modal-root"></div>
-<script type="module" src="js/projects.js?v=79"></script>
+<script type="module" src="js/projects.js?v=132"></script>
 </body>
 </html>

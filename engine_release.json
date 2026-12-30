@@ -1,6 +1,6 @@
 {
   "asset": "Ccc-Studio-engine-v0.6.1-universal.zip",
-  "build_id": "tela-0.6.1-pr576-cu128-sm86-89-120",
+  "build_id": "tela-0.6.1-pr576-cu128-sm86-89-120-codec",
   "engine_version": "0.6.1",
   "files": {
     "LICENSE": {
@@ -16,8 +16,8 @@
       "size": 10840
     },
     "UPGRADE_0.6.1.md": {
-      "sha256": "cd8cbb9f5bc48252f58d5101be2e45e6b49baf8b75cbcb19eb2fa3eb4b036662",
-      "size": 3327
+      "sha256": "33d2d53c01fbcc6c172f2757eca4215a21654e114d77689496291a42687cf58c",
+      "size": 5172
     },
     "assets/h3-act-scales.safetensors": {
       "sha256": "fca3cb231a28b72528f13956492d6c421f6f717bf0241a3e698e8488d6729bed",
@@ -68,12 +68,12 @@
       "size": 573952
     },
     "bin/tela.dll": {
-      "sha256": "ea6c52cf3b63e8cb067a846fe61863742a0473731104700101f43212dcb3d219",
-      "size": 166185984
+      "sha256": "224fb51cce308d0da082940ebb91eea497d8f7762ed0673495c66189386a3438",
+      "size": 166214144
     },
     "bin/tela.exe": {
-      "sha256": "8079e43f0321dde47becdc828e3850b135ceeb65767cb204e294515f5ab9cd24",
-      "size": 167547392
+      "sha256": "5ea8b8888264ef10614af4f7c36ed20a2074c4159d4a00f49a9c77bc9965160b",
+      "size": 167575552
     },
     "include/tela/engine.h": {
       "sha256": "78cae855e623c09e3a6e05f45c9fe5e3177d96d44f5f1ed1c059fa8d02b3e15f",
@@ -113,6 +113,6 @@
     }
   },
   "schema": 1,
-  "sha256": "8a3da15238e68982488c584d4828ef2272ef634e4b1b47947583c1739cf05941",
-  "size": 619197490
+  "sha256": "b6eed75b5a8f789a1851f08129b4f6eebeac776a54b8edfdd3023d6111d1d38b",
+  "size": 619226636
 }

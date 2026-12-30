@@ -8,7 +8,9 @@ Layout (new projects):
     ├─ anchors/         每次接力渲染生成的 22 帧尾锚片（派生文件）
     ├─ videos/          本项目生成的视频
     ├─ merged/          合并输出的成片
-    └─ upscaled/        本项目的超分输出
+    ├─ upscaled/        本项目的超分输出
+    ├─ images/          H3-Image 图片输出
+    └─ latents/         Latent 交接 .safetensors + sidecar（previews/ 放早停预览）
 
 Legacy flat layout (projects/<pid>.json) is still readable and is migrated
 into the folder layout the first time it is updated.
@@ -57,7 +59,7 @@ def _read(pid: str) -> dict | None:
 
 
 def asset_dir(pid: str, kind: str) -> Path:
-    """Return (and create) a project asset dir: refs|inbox|anchors|videos|merged|upscaled."""
+    """Return (and create) a project asset dir: refs|inbox|anchors|videos|merged|upscaled|latents|requests|images."""
     d = _folder(pid) / kind
     d.mkdir(parents=True, exist_ok=True)
     return d
