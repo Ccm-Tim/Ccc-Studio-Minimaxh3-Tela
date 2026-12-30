@@ -54,6 +54,24 @@ function relayEffectiveFramesForNet(net) {
   const k = Math.max(1, Math.round((n + RELAY_OVERLAP_DEFAULT - 5) / 17));
   return 17 * k + 5 - RELAY_OVERLAP_DEFAULT;
 }
+function isTaoMateUpsampler(name) {
+  const base = String(name || '').split(/[\\/]/).pop();
+  const taoUps = (models && models.taomate_upsamplers) || [];
+  return taoUps.some(f => f.name === base) ||
+    /(^|[^a-z])(upsampler|taomate|refvsr)([^a-z]|$)/i.test(base);
+}
+function currentSamplingSteps() {
+  const s = st();
+  if (s.custom_knots_enabled) {
+    const ck = _parseCustomKnots(s.custom_knots);
+    if (ck.ok) return ck.steps;
+  }
+  try {
+    const kn = computeKnots(s.scheduler_preset, s.steps || 6, s.scheduler || '12/3');
+    if (kn) return Math.max(0, String(kn).split(',').length - 1);
+  } catch { /* fall through to the numeric step count */ }
+  return parseInt(s.steps, 10) || 0;
+}
 const SAMPLERS = ['lcm', 'euler', 'piflow', 'res_2s', 'euler_ancestral', 'res_multistep',
   'dpmpp_2m', 'dpmpp_2m_sde', 'er_sde', 'dpmpp_3m_sde'];
 const SCHED_OPTS = [{ v: '12/3', t: '标准 12/3' }, { v: '6/3', t: '轻快 6/3' },
@@ -527,9 +545,13 @@ async function _drainSave() {
     _pendingPatch = null;
     setSaveUI('saving');
     try {
+      // Do NOT set keepalive here: Chromium caps keepalive request bodies at
+      // 64 KiB. Large projects exceed that and fetch() rejects with
+      // "Failed to fetch" before the request ever reaches the server. The
+      // pagehide sendBeacon below is the only unload fallback.
       const r = await fetch(`/api/projects/${pid}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch), keepalive: true,
+        body: JSON.stringify(patch),
       });
       if (!r.ok) {
         let msg = `${r.status}`;
@@ -2219,19 +2241,23 @@ async function renderProject(box) {
 function genGroupsCard() {
   const s = st();
   const card = el(`<div class="card col module-shell" data-module="gen">
-    <div class="module-head row"><button class="mod-fold" type="button">▾</button>
+    <div class="module-head row" style="flex-wrap:wrap"><button class="mod-fold" type="button">▾</button>
     <h3 class="grow">视频生成组</h3>
     <button class="btn ok" id="gp-all" title="按顺序自动生成所有已填好的组；无缝组自动接力上一组，无需等待">⚡ 一键生成</button>
     <button class="btn small ghost" id="gp-shots" title="把已填好的生成组作为一个 Tela --shots 原生多镜头任务一次渲染并拼接成一个视频；支持字段和限制见弹窗">🎬 原生多镜头</button>
     <button class="btn small ghost" id="gp-latent" title="Tela 原生 latent 交接：导出完整 latent、早停半程、续跑后半程、解码为视频；使用 Tela CLI 并会先释放 serve">🧬 Latent 交接</button>
+    <button class="btn small ghost" id="gp-expand-all" title="一键展开全部生成组">全部展开</button>
+    <button class="btn small ghost" id="gp-collapse-all" title="一键收起全部生成组；已固定展开的组会保持展开">全部收起</button>
     <button class="btn small ghost" id="gp-add">＋ 添加生成组</button>
     <button class="mod-pin" type="button">📍</button></div>
-    <div class="muted">每组是一套独立的提示词/参考/参数，各自提交队列；组可折叠、可删除（至少保留一组）。点击组头展开/收起。「⚡ 一键生成」把所有已填好的组按顺序排入一个链式任务，无缝组等上一组完成自动接力（可关页面）。</div>
+    <div class="muted">每组是一套独立的提示词/参考/参数，各自提交队列；组可折叠、可删除（至少保留一组）。点击组头展开/收起，或用「全部展开 / 全部收起」批量操作；已固定展开的组不会被批量收起。有第 2 组后，组1的图片/视频/音频参考、画面比例、分辨率、时长、Seed 和 Tela 官方高级功能旁会出现「同步」；第 2 组起的「无缝衔接」旁也有「同步」（只同步本组的开关到后续组）。总共 3 个及以上生成组时会先弹出目标组选择框（含全选 / 全部不选），只列出并同步所选组，不会复制提示词。「⚡ 一键生成」把所有已填好的组按顺序排入一个链式任务，无缝组等上一组完成自动接力（可关页面）。</div>
     <div class="muted">「🎬 原生多镜头」把已填好的组作为一个 Tela --shots 任务一次渲染成一个视频：支持提示词、帧数、Seed、参考图/视频/音频（含 :mp/:prompt/:w）、首帧/尾帧、keyframe-until、RefMod 和各组音频模式；要求所有镜头分辨率一致。不支持无缝接力（39 帧锁）、pins、ControlNet、窗口化、局部重绘/FaceFix、Remake、Latent/TaoMate、Guidance/SLG/Dial、Extend、Dub、外部音轨、prefix-noise-aug（含这些的组会被跳过）。</div>
     <div id="pj-groups" class="col" style="gap:10px;margin-top:10px"></div></div>`);
   card.querySelector('#gp-all').onclick = () => generateAll();
   card.querySelector('#gp-shots').onclick = () => openNativeShotsDialog();
   card.querySelector('#gp-latent').onclick = () => openLatentDialog();
+  card.querySelector('#gp-expand-all').onclick = () => setAllGroupsOpen(true);
+  card.querySelector('#gp-collapse-all').onclick = () => setAllGroupsOpen(false);
   card.querySelector('#gp-add').onclick = () => {
     groupSeq += 1;
     s.gen_groups.push({ id: 'g' + Date.now().toString(36) + groupSeq, name: `生成组 ${s.gen_groups.length + 1}`,
@@ -2245,17 +2271,80 @@ function genGroupsCard() {
   return card;
 }
 
-function renderGroups() {
+function setAllGroupsOpen(open) {
+  const s = st();
+  const groups = s.gen_groups || [];
+  if (!groups.length) return;
+  let changed = 0;
+  for (const g of groups) {
+    if (open) {
+      if (!g.open) changed++;
+      g.open = true;
+    } else if (!g.pinned) {
+      if (g.open) changed++;
+      g.open = false;
+    }
+  }
+  if (!changed) {
+    toast(open ? '所有生成组都已展开' : '所有可收起的生成组都已收起', 'ok', 2600);
+    return;
+  }
+  saveProject({ settings: s });
+  renderGroups();
+  const pinned = groups.filter(g => g.pinned).length;
+  toast(open
+    ? `已展开全部 ${groups.length} 个生成组`
+    : (pinned ? `已收起生成组；${pinned} 个固定展开的组保持展开` : `已收起全部 ${groups.length} 个生成组`),
+    'ok', 3200);
+}
+
+function renderGroups(anchorGid = null) {
   const holder = document.getElementById('pj-groups');
   if (!holder) return;
   const s = st();
+  // The groups live inside #main (the page scroller). Rebuilding the list can
+  // otherwise lose the reader's place, especially with many expanded groups.
+  // Remember the clicked group's viewport offset (or the first visible group
+  // when there is no explicit anchor), then put it back after rebuilding.
+  const scroller = holder.closest('#main');
+  let scrollAnchor = null;
+  if (scroller) {
+    const cards = [...holder.querySelectorAll(':scope > .group-card')];
+    const viewportTop = scroller.getBoundingClientRect().top;
+    const target = (anchorGid ? cards.find(c => c.dataset.gid === String(anchorGid)) : null)
+      || cards.find(c => c.getBoundingClientRect().bottom > viewportTop + 1)
+      || cards[cards.length - 1];
+    scrollAnchor = {
+      scroller,
+      gid: target?.dataset.gid || '',
+      top: target ? target.getBoundingClientRect().top - viewportTop : null,
+      scrollTop: scroller.scrollTop,
+    };
+  }
   holder.innerHTML = '';
   s.gen_groups.forEach((g, i) => holder.appendChild(groupCard(g, i)));
   renderGroupRefsAll();
   refreshGroupPreviews();
+  const restore = () => {
+    if (!scrollAnchor || !scrollAnchor.scroller.isConnected) return;
+    const cards = [...holder.querySelectorAll(':scope > .group-card')];
+    const target = scrollAnchor.gid ? cards.find(c => c.dataset.gid === scrollAnchor.gid) : null;
+    if (target && Number.isFinite(scrollAnchor.top)) {
+      const current = target.getBoundingClientRect().top - scrollAnchor.scroller.getBoundingClientRect().top;
+      scrollAnchor.scroller.scrollTop += current - scrollAnchor.top;
+    } else {
+      scrollAnchor.scroller.scrollTop = scrollAnchor.scrollTop;
+    }
+  };
+  restore();
+  if (scrollAnchor) requestAnimationFrame(restore);
 }
 
 function groupCard(g, idx) {
+  const groupCount = s_gen_count();
+  const canSync = idx === 0 && groupCount > 1;
+  const canSyncSeamless = idx > 0 && idx < groupCount - 1;
+  const hasSyncButtons = canSync || canSyncSeamless;
   if (normalizeGroupDimension(g)) saveProject({ settings: st() });
   // Old seamless groups stored the pre-trim target (17k+5). Normalize once to
   // the real post-trim effective frame count (a multiple of 17) so "时长"
@@ -2268,7 +2357,7 @@ function groupCard(g, idx) {
     }
   }
   if (g.pinned) g.open = true;   // pinned groups always stay expanded
-  const card = el(`<div class="card col group-card${g.open ? '' : ' group-collapsed'}" style="${g.open ? '' : 'padding-bottom:10px'}">
+  const card = el(`<div class="card col group-card${g.open ? '' : ' group-collapsed'}" data-gid="${escHtml(g.id)}" style="${g.open ? '' : 'padding-bottom:10px'}">
     <div class="row ghead" style="cursor:pointer">
       <span class="arrow" style="color:var(--txt2)">${g.open ? '▼' : '▶'}</span>
       <b class="grow">${g.name}</b>
@@ -2288,14 +2377,20 @@ function groupCard(g, idx) {
     }
     g.open = !g.open;
     saveProject({ settings: st() });
-    renderGroups();
+    // Toggle in place: rebuilding the whole list here would make the page jump
+    // away from the group the user just clicked when there are many groups.
+    card.classList.toggle('group-collapsed', !g.open);
+    card.style.paddingBottom = g.open ? '' : '10px';
+    const arrow = card.querySelector('.arrow');
+    if (arrow) arrow.textContent = g.open ? '▼' : '▶';
+    if (g.open) refreshGroupPreviews();
   };
   card.querySelector('.gpin').onclick = (e) => {
     e.stopPropagation();
     g.pinned = !g.pinned;
     if (g.pinned) g.open = true;
     saveProject({ settings: st() });
-    renderGroups();
+    renderGroups(g.id);
     toast(g.pinned ? '本组已固定展开：之后点击组标题不会收缩' : '已取消固定展开', 'ok', 2600);
   };
   if (idx > 0) card.querySelector('.gdel').onclick = () => {
@@ -2329,22 +2424,22 @@ function groupCard(g, idx) {
   const matchingSizes = ALL_H3_SIZES.filter(v => nearestRatioKey(v) === g.ratio)
     .sort((a, b) => sizeArea(a) - sizeArea(b));
   const sizeOptions = matchingSizes.map(v => `<option value="${v}" ${!g.auto_size && g.size === v ? 'selected' : ''}>${v} · ${mpLabelForSize(v)}</option>`).join('') +
-    (!g.auto_size && !ALL_H3_SIZES.includes(g.size)
-      ? `<option value="${g.size}" selected>${g.size} · ${mpLabelForSize(g.size)}（自定义）</option>` : '') +
+    (!g.auto_size && g.size && !matchingSizes.includes(g.size)
+      ? `<option value="${g.size}" selected>${g.size} · ${mpLabelForSize(g.size)}（${ALL_H3_SIZES.includes(g.size) ? '与当前比例不一致' : '自定义'}）</option>` : '') +
     `<option value="__mp__" ${g.auto_size ? 'selected' : ''}>按比例与 MP 自适应${g.auto_size ? ` · ${g.size} · ${Number(g.mp)} MP` : ''}…</option>`;
   const initialSeedMode = seedModeOf(g);
   const initialSeedMeta = SEED_MODE_META[initialSeedMode];
   const grid = el(`<div class="g-quicksettings"><div class="grid2" style="margin-top:8px">
-    <div><label>画面比例</label><select data-f="ratio">${Object.keys(RATIOS).map(k => `<option ${g.ratio === k ? 'selected' : ''}>${k}</option>`).join('')}</select></div>
-    <div><label>分辨率（H3 常用）</label><select data-f="size">${sizeOptions}</select></div>
+    <div><div class="g-field-head"><label>画面比例</label>${canSync ? groupSyncButtonHtml('ratio', '把组1的画面比例同步到后续组') : ''}</div><select data-f="ratio">${Object.keys(RATIOS).map(k => `<option ${g.ratio === k ? 'selected' : ''}>${k}</option>`).join('')}</select></div>
+    <div><div class="g-field-head"><label>分辨率（H3 常用）</label>${canSync ? groupSyncButtonHtml('size', '把组1的分辨率 / MP 设定同步到后续组') : ''}</div><select data-f="size">${sizeOptions}</select></div>
   </div>
   <div class="g-mpwrap" style="margin-top:8px;display:${g.auto_size ? 'block' : 'none'}">
     <label>MP 档位（按上面画面比例换算成实际像素）</label><select data-f="mp">${MP_LADDER.map(m => `<option value="${m}" ${Number(g.mp) === m ? 'selected' : ''}>${m} MP</option>`).join('')}</select>
   </div>
   <div class="grid2" style="margin-top:8px">
-    <div><label>有效成片时长（秒，建议 ≤15）</label><input type="number" data-f="sec" step="0.1" min="0.5" value="${((g.frames || 73) / 24).toFixed(2)}">
+    <div><div class="g-field-head"><label>有效成片时长（秒，建议 ≤15）</label>${canSync ? groupSyncButtonHtml('frames', '把组1的有效成片时长同步到后续组（无缝组按可用帧档位对齐）') : ''}</div><input type="number" data-f="sec" step="0.1" min="0.5" value="${((g.frames || 73) / 24).toFixed(2)}">
       <div class="muted g-sec-hint"></div></div>
-    <div class="seed-field"><label>Seed（随机种子）</label>
+    <div class="seed-field"><div class="g-field-head"><label>Seed（随机种子）</label>${canSync ? groupSyncButtonHtml('seed', '把组1的 Seed 数值与随机方式同步到后续组') : ''}</div>
       <div class="seed-row">
         <input type="number" data-f="seed" step="1" value="${g.seed ?? -1}">
         <div class="seed-mode-wrap">
@@ -2525,7 +2620,7 @@ function groupCard(g, idx) {
         g.size = computeH3Size(g.ratio || '16:9', g.mp);
       }
       saveProject({ settings: st() });
-      renderGroups();
+      renderGroups(g.id);
     };
   });
 
@@ -2533,8 +2628,11 @@ function groupCard(g, idx) {
   // 再把这个锚片交给 extend 做音视频同锁；上传接力视频优先于上一组视频。
   if (idx > 0) {
     const seam = el(`<div class="relay-box" data-relay-gid="${g.id}">
-      <label class="relay-toggle"><input type="checkbox" ${g.seamless ? 'checked' : ''}>
-        <span>🔗 无缝衔接 — 取接力源末尾39帧（画面+音轨）生成独立锚片并音视频同锁接力；生成结果开头自带39帧重叠，稍后可在「剪辑台」逐段选择裁前/裁后</span></label>
+      <div class="relay-head" style="display:flex;align-items:flex-start;gap:8px;flex-wrap:wrap">
+        <label class="relay-toggle grow"><input type="checkbox" ${g.seamless ? 'checked' : ''}>
+          <span>🔗 无缝衔接 — 取接力源末尾39帧（画面+音轨）生成独立锚片并音视频同锁接力；生成结果开头自带39帧重叠，稍后可在「剪辑台」逐段选择裁前/裁后</span></label>
+        ${canSyncSeamless ? groupSyncButtonHtml('seamless', '把本组的无缝衔接开关（开/关）同步到后续组；不复制自定义接力视频') : ''}
+      </div>
       <div class="relay-tools row" style="display:${g.seamless ? 'flex' : 'none'}">
         <button class="btn small ghost relay-up" type="button" title="优先使用此视频的末尾39帧（画面+音轨），而不是上一组最近视频">📎 上传接力视频</button>
         <button class="btn small ghost relay-clear" type="button" title="取消自选视频，恢复使用上一组最近完成的视频">取消自选</button>
@@ -2562,8 +2660,11 @@ function groupCard(g, idx) {
     seam.querySelector('.relay-toggle input').onchange = (e) => {
       g.seamless = e.target.checked;
       g.frames = g.seamless ? relayEffectiveFramesForNet(g.frames || 73) : snapFrames(g.frames || 73);
-      saveProject({ settings: st() });
-      renderGroups();
+      // Update this card in place. Re-rendering every group on this toggle used
+      // to move the page away from the group being edited in long projects.
+      tools.style.display = g.seamless ? 'flex' : 'none';
+      refreshRelaySourceLabels();
+      updSec();
     };
     upBtn.onclick = () => fileIn.click();
     fileIn.onchange = async () => {
@@ -2576,7 +2677,7 @@ function groupCard(g, idx) {
         g.relay_video = { path: up.path, url: up.url, name: f.name };
         saveProject({ settings: st() });
         toast('接力视频已上传；本组生成时将优先取它的最后39帧（画面+音轨）', 'ok', 5000);
-        renderGroups();
+        renderGroups(g.id);
       } catch (e) {
         toast(`接力视频上传失败: ${e.message}`, 'err');
         upBtn.disabled = false;
@@ -2587,7 +2688,7 @@ function groupCard(g, idx) {
       g.relay_video = null;
       saveProject({ settings: st() });
       toast('已取消自选接力视频，恢复使用上一组最近生成的视频', 'ok', 4000);
-      renderGroups();
+      renderGroups(g.id);
     };
     body.appendChild(seam);
   }
@@ -2599,6 +2700,16 @@ function groupCard(g, idx) {
   const go = el('<button class="btn ok" style="padding:11px;margin-top:10px">🎬 生成本组视频（加入队列）</button>');
   go.onclick = () => submitGroup(g, idx);
   body.appendChild(go);
+  if (hasSyncButtons) {
+    card.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-group-sync]');
+      if (!btn || !card.contains(btn)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const key = btn.dataset.groupSync;
+      requestGroupSync(key, g);
+    });
+  }
   return card;
 }
 
@@ -2618,12 +2729,12 @@ function groupPinsSection(g) {
       if (v === null) return;
       p.pin = Math.max(0, parseInt(v) || 0);
       saveProject({ settings: st() });
-      renderGroups();
+      renderGroups(g.id);
     };
     chip.querySelector('.rm').onclick = () => {
       g.pins.splice(i, 1);
       saveProject({ settings: st() });
-      renderGroups();
+      renderGroups(g.id);
     };
     row.appendChild(chip);
   });
@@ -2638,7 +2749,7 @@ function groupPinsSection(g) {
       if (up.deduped) toast('相同素材已存在于本项目，直接复用', 'ok', 4000);
       saveProject({ settings: st() });
     } catch (e) { toast(`上传失败: ${e.message}`, 'err'); }
-    renderGroups();
+    renderGroups(g.id);
   };
   dz.onclick = () => input.click();
   dz.appendChild(input);
@@ -2914,7 +3025,7 @@ function _advFileBox(g, key, label, accept, hint = '', afterUpload = null) {
       }
       saveProject({ settings: st() });
       toast(`已上传：${f.name}`, 'ok', 2500);
-      renderGroups();
+      renderGroups(g.id);
     } catch (e) {
       toast(`上传失败：${e.message}`, 'err', 6000);
       btn.disabled = false; btn.textContent = cur?.path ? '更换' : '上传';
@@ -2923,7 +3034,7 @@ function _advFileBox(g, key, label, accept, hint = '', afterUpload = null) {
   rm.onclick = () => {
     g[key] = null;
     saveProject({ settings: st() });
-    renderGroups();
+    renderGroups(g.id);
   };
   return wrap;
 }
@@ -3025,11 +3136,13 @@ function advAudioValue(g) {
 
 function groupAdvancedSection(g, idx) {
   const s = st();
+  const advSyncTargets = (s.gen_groups || []).length - 1;
+  const canSyncAdvanced = idx === 0 && advSyncTargets > 0;
   advEnsureState(g);
   let refreshAdv = () => {};
   const cardSyncers = [];
   const details = el(`<details class="adv-details"${g.adv_open ? ' open' : ''}>
-<summary><span class="adv-summary-title">🧪 Tela 官方高级功能</span><span class="adv-count-badge">未启用</span><span class="muted adv-summary-open">点击展开 / 收起</span></summary>
+<summary><span class="adv-summary-title">🧪 Tela 官方高级功能</span><span class="adv-count-badge">未启用</span>${canSyncAdvanced ? groupSyncButtonHtml('advanced', '把组1的全部 Tela 官方高级功能（启用状态和保留参数，不含中间帧锚定）同步到后续组') : ''}<span class="muted adv-summary-open">点击展开 / 收起</span></summary>
     <div class="adv-apply-bar">
       <div class="adv-summary-line"><b>已启用摘要</b><div class="adv-summary" aria-live="polite"></div></div>
       <div class="adv-apply-row">
@@ -3223,14 +3336,19 @@ function groupAdvancedSection(g, idx) {
   // Latent upscaler / two-stage refine
   const luCard = addCard('latent', '🧠 潜空间放大 / 两阶段精修（Latent Upscaler）',
     '在采样中途把视频 latent 放大后再继续采样，能生成新的细节；成本约为普通渲染的 2–4 倍。尺寸/倍率留空默认 2×。TaoMate-RefVSR 需要 Ref2VA 主模型 + upsampler.safetensors + adapter.safetensors，可点下方「推荐参数」按钮；给已有视频做 2K 超分时上传到「参考超分源视频」并添加参考图，且把本组帧数设为源视频帧数。split 需要 S1+S2 等于本组总步数，且不能与窗口化/ControlNet 同时使用；本工作台暂不与局部重绘/FaceFix、Remake、Extend、Dub 组合。');
-  const luModeWrap = el('<div class="adv-field"><label>Latent Upscaler 模式</label><select>' +
+  const luModeWrap = el('<div class="adv-field" style="grid-column:1 / -1"><label>Latent Upscaler 模式</label><select>' +
     '<option value="">请选择 Latent Upscaler 模式…</option>' +
     '<option value="refine">放大 + 精修（:denoise / :steps）</option>' +
     '<option value="split">两阶段拆分（S1+S2，需总步数匹配）</option>' +
     '<option value="upscale_only">只放大 latent（不二次采样）</option>' +
     '<option value="same_size">同尺寸精修（none:denoise，不加载放大器）</option>' +
-    '</select></div>');
+    '</select><div class="row" style="gap:8px;margin-top:6px;flex-wrap:wrap">' +
+    '<button type="button" class="btn small ghost lu-load-defaults" title="按当前模式填入一组可用默认值；不会修改其他高级卡片">加载默认参数</button></div>' +
+    '<div class="muted lu-mode-help" style="line-height:1.55"></div></div>');
   const luModeSel = luModeWrap.querySelector('select');
+  luModeSel.classList.add('lu-mode-select');
+  const luDefaultsBtn = luModeWrap.querySelector('.lu-load-defaults');
+  const luModeHelp = luModeWrap.querySelector('.lu-mode-help');
   const luModeValues = ['refine', 'split', 'upscale_only', 'same_size'];
   luModeSel.value = luModeValues.includes(String(g.lu_mode || '')) ? g.lu_mode : '';
   luCard.appendChild(luModeWrap);
@@ -3244,26 +3362,13 @@ function groupAdvancedSection(g, idx) {
   luSel.onchange = () => { g.lu_model = luSel.value; saveProject({ settings: st() }); };
   luWrap.appendChild(luSel);
   luCard.appendChild(luWrap);
-  const syncLuCard = () => {
-    luSel.disabled = !luModeSel.value || luModeSel.value === 'off' || luModeSel.value === 'same_size';
-  };
-  luModeSel.onchange = () => {
-    g.lu_mode = luModeSel.value;
-    syncLuCard();
-    saveProject({ settings: st() });
-  };
-  syncLuCard();
-  cardSyncers.push(() => {
-    luModeSel.value = luModeValues.includes(String(g.lu_mode || '')) ? g.lu_mode : '';
-    syncLuCard();
-  });
-  _advText(luCard, g, '目标尺寸 size（WxH，可空，如 960x960）', 'lu_size', '', '960x544', '与“放大倍率”二选一；宽高需为 32 的倍数；留空用默认 2×。');
-  _advText(luCard, g, '放大倍率 scale（如 1.5 / 2，可空）', 'lu_scale', '', '2');
-  _advText(luCard, g, '两阶段步数 S1+S2（split 模式必填，如 6+2）', 'lu_split', '', '6+2', 'S1+S2 必须等于本组当前采样总步数（项目步数或自定义 knots 的步数）。');
-  _advNum(luCard, g, '精修 denoise（0 < d ≤ 1；refine/same_size 必填）', 'lu_denoise', '', 'step="0.05" min="0.01" max="1"', '0.3–0.5 更保守；同尺寸精修必须填写。');
-  _advNum(luCard, g, '阶段 2 步数 steps（可选；refine/same_size 用）', 'lu_steps', '', 'min="1" max="1000"', '填了 denoise 时可以指定精修步数；split/只放大模式不要填。');
-  _advText(luCard, g, '阶段 2 采样器 sampler（可选，如 euler）', 'lu_sampler', '', 'euler', '仅 refine / split / same_size 有效；留空沿用本组采样器。');
-  _advNum(luCard, g, '阶段 2 Spark warmup（0–1，可选）', 'lu_spark_warmup', '', 'step="0.05" min="0" max="1"');
+  const luSizeIn = _advText(luCard, g, '目标尺寸 size（WxH，可空，如 960x960）', 'lu_size', '', '960x544', '与“放大倍率”二选一；宽高需为 32 的倍数；留空用默认 2×。');
+  const luScaleIn = _advText(luCard, g, '放大倍率 scale（如 1.5 / 2，可空）', 'lu_scale', '', '2');
+  const luSplitIn = _advText(luCard, g, '两阶段步数 S1+S2（split 模式必填，如 6+2）', 'lu_split', '', '6+2', 'S1+S2 必须等于本组当前采样总步数（项目步数或自定义 knots 的步数）。');
+  const luDenoiseIn = _advNum(luCard, g, '精修 denoise（0 < d ≤ 1；refine/same_size 必填）', 'lu_denoise', '', 'step="0.05" min="0.01" max="1"', '0.3–0.5 更保守；同尺寸精修必须填写。');
+  const luStepsIn = _advNum(luCard, g, '阶段 2 步数 steps（可选；refine/same_size 用）', 'lu_steps', '', 'min="1" max="1000"', '填了 denoise 时可以指定精修步数；split/只放大模式不要填。');
+  const luSamplerIn = _advText(luCard, g, '阶段 2 采样器 sampler（可选，如 euler）', 'lu_sampler', '', 'euler', '仅 refine / split / same_size 有效；留空沿用本组采样器。');
+  const luSparkIn = _advNum(luCard, g, '阶段 2 Spark warmup（0–1，可选）', 'lu_spark_warmup', '', 'step="0.05" min="0" max="1"');
   const refvsrAdapters = (models && models.taomate_adapters) || [];
   const refvsrUps = (models && models.taomate_upsamplers) || [];
   const refvsrAdapterWrap = el('<div class="adv-field"><label>TaoMate / RefVSR adapter LoRA（选中后本组只加载该 adapter，临时停用项目 LoRA）</label></div>');
@@ -3276,7 +3381,7 @@ function groupAdvancedSection(g, idx) {
   refvsrAdapterSel.onchange = () => { g.lu_adapter = refvsrAdapterSel.value || null; saveProject({ settings: st() }); };
   refvsrAdapterWrap.appendChild(refvsrAdapterSel);
   luCard.appendChild(refvsrAdapterWrap);
-  luCard.appendChild(_advFileBox(g, 'lu_canvas', '参考超分源视频（TaoMate-RefVSR 可选）', 'video/*',
+  const luCanvasBox = _advFileBox(g, 'lu_canvas', '参考超分源视频（TaoMate-RefVSR 可选）', 'video/*',
     '给已有视频做 RefVSR 2K 超分时上传；需选择 TaoMate upsampler + adapter，模式选「放大 + 精修」，并在本组添加参考图片。上传后会自动把本组帧数对齐到源视频帧数（Tela 配置为 full_clip）；留空则先生成再放大。',
     async (val, gg) => {
       try {
@@ -3288,7 +3393,172 @@ function groupAdvancedSection(g, idx) {
           toast(`已按源视频设置本组帧数：${snapped}（源 ${src} 帧）`, 'ok', 5000);
         }
       } catch (e) { toast(`读取源视频帧数失败：${e.message}`, 'warn', 5000); }
-    }));
+    });
+  luCard.appendChild(luCanvasBox);
+  const luFields = {
+    model: luWrap,
+    size: luSizeIn.closest('.adv-field'),
+    scale: luScaleIn.closest('.adv-field'),
+    split: luSplitIn.closest('.adv-field'),
+    denoise: luDenoiseIn.closest('.adv-field'),
+    steps: luStepsIn.closest('.adv-field'),
+    sampler: luSamplerIn.closest('.adv-field'),
+    spark: luSparkIn.closest('.adv-field'),
+    adapter: refvsrAdapterWrap,
+    canvas: luCanvasBox,
+  };
+  for (const [key, wrap] of Object.entries(luFields)) {
+    if (wrap) wrap.dataset.luField = key;
+  }
+  const LU_MODE_FIELDS = {
+    refine: ['model', 'size', 'scale', 'denoise', 'steps', 'sampler', 'spark', 'adapter', 'canvas'],
+    split: ['model', 'size', 'scale', 'split', 'sampler', 'spark'],
+    upscale_only: ['model', 'size', 'scale'],
+    same_size: ['denoise', 'steps', 'sampler', 'spark'],
+  };
+  const LU_MODE_HELP = {
+    refine: '当前模式使用：放大器模型、目标尺寸或倍率（二选一）、denoise、阶段 2 步数、采样器、Spark warmup，以及可选的 TaoMate adapter / 参考超分源视频。灰显字段保留原值，不提交也不参与校验。',
+    split: '当前模式使用：放大器模型、S1+S2（必须等于本组总步数）、目标尺寸或倍率、采样器、Spark warmup。灰显字段保留原值，不提交也不参与校验。',
+    upscale_only: '当前模式只使用：放大器模型、目标尺寸或倍率；没有阶段 2 采样。灰显字段保留原值，不提交也不参与校验。',
+    same_size: '当前模式只做同尺寸精修：使用 denoise、阶段 2 步数、采样器、Spark warmup；不加载放大器，也不使用尺寸 / 倍率 / S1+S2 / TaoMate 字段。灰显字段保留原值，不提交也不参与校验。',
+    '': '先选择一种模式。灰显字段表示当前模式不使用，会保留原值，但不提交、不参与校验。',
+  };
+  const luInactiveDisabled = new WeakMap();
+  const setLuFieldActive = (wrap, active) => {
+    if (!wrap) return;
+    wrap.classList.toggle('lu-field-off', !active);
+    wrap.setAttribute('aria-disabled', active ? 'false' : 'true');
+    wrap.querySelectorAll('input, select, textarea, button').forEach(ctl => {
+      if (!active) {
+        if (!luInactiveDisabled.has(ctl)) luInactiveDisabled.set(ctl, ctl.disabled);
+        ctl.disabled = true;
+      } else if (luInactiveDisabled.has(ctl)) {
+        ctl.disabled = luInactiveDisabled.get(ctl);
+        luInactiveDisabled.delete(ctl);
+      }
+    });
+  };
+  const syncLuCard = () => {
+    const mode = luModeSel.value;
+    const active = LU_MODE_FIELDS[mode] || [];
+    for (const [key, wrap] of Object.entries(luFields)) setLuFieldActive(wrap, active.includes(key));
+    luModeHelp.textContent = LU_MODE_HELP[mode] ?? LU_MODE_HELP[''];
+    luDefaultsBtn.disabled = !mode;
+    luDefaultsBtn.title = mode
+      ? '按当前模式填入一组可用默认值；灰显字段保留原值，但不会提交或参与校验'
+      : '请先选择 Latent Upscaler 模式';
+  };
+  luModeSel.onchange = () => {
+    g.lu_mode = luModeSel.value;
+    syncLuCard();
+    saveProject({ settings: st() });
+  };
+  cardSyncers.push(() => {
+    luModeSel.value = luModeValues.includes(String(g.lu_mode || '')) ? g.lu_mode : '';
+    syncLuCard();
+  });
+  syncLuCard();
+
+  luDefaultsBtn.onclick = () => {
+    const mode = luModeSel.value;
+    if (!mode) { toast('请先选择 Latent Upscaler 模式', 'warn', 4000); return; }
+    const baseOf = (v) => String(v || '').split(/[\\/]/).pop();
+    const genericModel = () => luList.find(f => !isTaoMateUpsampler(f.name)) || null;
+    const taoModel = () => {
+      const cur = baseOf(g.lu_model);
+      return luList.find(f => f.name === cur && isTaoMateUpsampler(f.name))
+        || luList.find(f => isTaoMateUpsampler(f.name))
+        || refvsrUps.find(f => f.name) || null;
+    };
+    let msg = '';
+    if (mode === 'same_size') {
+      g.lu_denoise = 0.3;
+      g.lu_steps = 4;
+      g.lu_sampler = 'euler';
+      g.lu_spark_warmup = null;
+      msg = '已载入同尺寸精修默认参数：denoise 0.3 / 4 步 / euler（不加载放大器）';
+    } else if (mode === 'upscale_only') {
+      const cur = baseOf(g.lu_model);
+      const m = luList.find(f => f.name === cur && !isTaoMateUpsampler(f.name)) || genericModel();
+      if (!m) {
+        toast('「只放大 latent」需要普通放大器；TaoMate-RefVSR 只能配合「放大 + 精修」。请安装普通 latent upscaler 或改用精修模式', 'warn', 7000);
+        return;
+      }
+      g.lu_model = m.name;
+      g.lu_scale = '2';
+      g.lu_size = '';
+      msg = `已载入只放大默认参数：x2 / ${m.name}（无阶段 2）`;
+    } else if (mode === 'split') {
+      const total = currentSamplingSteps();
+      if (total < 2) {
+        toast('当前采样总步数不足 2 步，无法使用两阶段拆分；请先提高本组采样步数，或改用「放大 + 精修」', 'warn', 7000);
+        return;
+      }
+      const cur = baseOf(g.lu_model);
+      const m = luList.find(f => f.name === cur && !isTaoMateUpsampler(f.name)) || genericModel();
+      if (!m) {
+        toast('两阶段拆分不支持 TaoMate-RefVSR，当前也没有普通 latent upscaler；请安装普通模型或改用「放大 + 精修」', 'warn', 7000);
+        return;
+      }
+      const s2 = total >= 3 ? 2 : 1;
+      const s1 = total - s2;
+      g.lu_model = m.name;
+      g.lu_split = `${s1}+${s2}`;
+      g.lu_scale = '2';
+      g.lu_size = '';
+      g.lu_sampler = 'euler';
+      g.lu_spark_warmup = null;
+      msg = `已载入两阶段拆分默认参数：${s1}+${s2}（= 当前 ${total} 步）/ euler / x2`;
+    } else if (mode === 'refine') {
+      const cur = baseOf(g.lu_model);
+      let m = null;
+      let tao = false;
+      const hasTaoFields = !!g.lu_adapter || !!g.lu_canvas?.path;
+      if (isTaoMateUpsampler(cur) || hasTaoFields) {
+        m = taoModel();
+        if (!m) {
+          toast('检测到 TaoMate adapter / 参考源视频，但没有可用的 TaoMate upsampler。请安装 upsampler.safetensors，或改用普通模型', 'warn', 7000);
+          return;
+        }
+        tao = true;
+      } else if (cur) {
+        m = luList.find(f => f.name === cur) || { name: cur };
+        tao = isTaoMateUpsampler(m.name);
+      } else {
+        m = genericModel() || taoModel();
+        if (!m) {
+          toast('未找到 latent upscaler：请把模型放到 models/latent_upscale_models/ 后刷新项目', 'warn', 7000);
+          return;
+        }
+        tao = isTaoMateUpsampler(m.name);
+      }
+      if (tao && !g.lu_adapter) {
+        const ad = refvsrAdapters[0];
+        if (!ad) {
+          toast('TaoMate-RefVSR 需要 adapter.safetensors（models/loras/TaoMate-RefVSR/）；没有 adapter 时请改用普通放大器', 'warn', 7000);
+          return;
+        }
+        g.lu_adapter = ad.path || ad.name;
+      }
+      if (m?.name) g.lu_model = m.name;
+      g.lu_denoise = 0.5;
+      g.lu_steps = tao ? 2 : 4;
+      g.lu_sampler = 'euler';
+      g.lu_scale = '2';
+      g.lu_size = '';
+      g.lu_spark_warmup = null;
+      msg = tao
+        ? '已载入 TaoMate 精修默认参数：euler / 2 步 / denoise 0.5 / x2 / adapter'
+        : '已载入放大 + 精修默认参数：euler / 4 步 / denoise 0.5 / x2';
+    } else {
+      toast('该模式暂无预设参数，请手动填写', 'warn', 5000);
+      return;
+    }
+    g.lu_mode = mode;
+    saveProject({ settings: st() });
+    renderGroups(g.id);
+    toast(msg, 'ok', 6000);
+  };
   const luQuick = el('<button type="button" class="btn small ghost" style="margin-top:6px">⚡ 应用 TaoMate-RefVSR 推荐参数</button>');
   luQuick.onclick = () => {
     const up = refvsrUps[0];
@@ -3309,7 +3579,7 @@ function groupAdvancedSection(g, idx) {
     g.lu_sampler = '';
     g.lu_spark_warmup = null;
     saveProject({ settings: st() });
-    renderGroups();
+    renderGroups(g.id);
     toast('已套用 TaoMate-RefVSR 推荐参数：refine / denoise 0.5 / steps 2 / x2 / adapter；可再上传参考超分源视频', 'ok', 6500);
   };
   luCard.appendChild(luQuick);
@@ -3364,7 +3634,7 @@ function groupAdvancedSection(g, idx) {
       rm.onclick = () => {
         g.dial_rack.splice(i, 1);
         saveProject({ settings: st() });
-        renderGroups();
+        renderGroups(g.id);
       };
       row.append(sel, stIn, holdWrap, rm);
       rackBox.appendChild(row);
@@ -3380,7 +3650,7 @@ function groupAdvancedSection(g, idx) {
     if (g.dial_rack.length >= 8) { toast('Dial Rack 最多 8 个 Dial', 'warn'); return; }
     g.dial_rack.push({ name: dialList[0].name, strength: 1, hold: false });
     saveProject({ settings: st() });
-    renderGroups();
+    renderGroups(g.id);
   };
   dialCard.appendChild(addDial);
   if (!dialList.length) dialCard.appendChild(el('<div class="muted adv-hint">未找到 H3 Dials：请把官方 dial *.safetensors 放到 models/dials/ 后刷新项目。</div>'));
@@ -3545,6 +3815,290 @@ function groupAdvancedSection(g, idx) {
 
 function s_gen_count() { return (st().gen_groups || []).length; }
 
+// Group 1 is the template for these targeted copy actions. Only the exact
+// section requested by the clicked button is copied; prompts are never changed.
+function groupSyncButtonHtml(key, title) {
+  return `<button type="button" class="grp-sync-btn" data-group-sync="${escHtml(key)}" title="${escHtml(title)}">同步</button>`;
+}
+function cloneGroupSyncValue(value) {
+  if (value === undefined) return undefined;
+  return JSON.parse(JSON.stringify(value));
+}
+const GROUP_SYNC_INFO = {
+  'ref-image': {
+    title: '同步图片参考',
+    description: '把组1的图片参考（含每张图的 mp、:prompt、:w 等单独设置）同步到所选组。所选组已有的图片参考会被替换，提示词不会改变。',
+  },
+  'ref-video': {
+    title: '同步视频参考',
+    description: '把组1的视频参考（含裁剪、帧率、分辨率上限、音轨开关、:prompt、:w 和预处理文件）同步到所选组。所选组已有的视频参考会被替换，提示词不会改变。',
+  },
+  'ref-audio': {
+    title: '同步音频参考',
+    description: '把组1的音频参考（含裁剪和预处理文件）及「音频驱动（口播）」开关同步到所选组。所选组已有的音频参考会被替换，提示词不会改变。',
+  },
+  ratio: {
+    title: '同步画面比例',
+    description: '把组1的画面比例同步到所选组；自动分辨率组按各自的 MP 档位重新计算，固定分辨率组匹配最接近的常用分辨率。',
+  },
+  size: {
+    title: '同步分辨率',
+    description: '把组1的分辨率、MP 档位和自动/固定模式同步到所选组；应用会自动对齐比例标签。',
+  },
+  frames: {
+    title: '同步有效成片时长',
+    description: '把组1的有效成片时长同步到所选组；无缝衔接组会自动对齐到可用的帧档位。',
+  },
+  seed: {
+    title: '同步 Seed',
+    description: '把组1的 Seed 数值和随机方式（每次随机 / 新固定随机 / 使用上次种子）同步到所选组。',
+  },
+  advanced: {
+    title: '同步 Tela 官方高级功能',
+    description: '把组1的全部 Tela 官方高级功能（启用状态和保留参数）同步到所选组。会覆盖所选组已有的高级配置；提示词、基础参考素材、比例 / 分辨率 / 时长 / Seed 和中间帧锚定不会改变。',
+  },
+  seamless: {
+    title: '同步无缝衔接',
+    description: '把本组的「无缝衔接」开关状态同步到所选后续组；不复制自定义接力视频。仅列出本组之后的组，不会出现组1、本组或更早的组。启用或关闭时，各组有效帧数会按当前衔接模式自动对齐。',
+  },
+};
+function _groupSyncContext(source, onlyTargets = null) {
+  const s = st();
+  const groups = s.gen_groups || [];
+  const sourceIndex = groups.indexOf(source);
+  if (sourceIndex < 0 || sourceIndex >= groups.length - 1) return null;
+  const following = groups.slice(sourceIndex + 1);
+  const targets = Array.isArray(onlyTargets)
+    ? onlyTargets.filter(t => t && t !== source && following.includes(t))
+    : following;
+  if (!targets.length) return null;
+  return { s, groups, sourceIndex, targets };
+}
+function syncGroupRefsToLater(kind, source, onlyTargets = null, opts = {}) {
+  const ctx = _groupSyncContext(source, onlyTargets);
+  if (!ctx) return;
+  const targets = ctx.targets;
+  const labels = { image: '图片参考', video: '视频参考', audio: '音频参考' };
+  const label = labels[kind] || kind;
+  const src = Array.isArray(source.refs?.[kind]) ? source.refs[kind] : [];
+  const pending = src.some(r => r?.uploading)
+    || targets.some(t => (Array.isArray(t.refs?.[kind]) ? t.refs[kind] : []).some(r => r?.uploading));
+  if (pending) {
+    toast(`组1或后续组还有${label}正在上传，请等上传完成后再同步`, 'warn', 6000);
+    return;
+  }
+  const copied = src.map(r => {
+    const c = cloneGroupSyncValue(r) || {};
+    delete c.uploading; delete c._tok; delete c.uploadError;
+    return c;
+  });
+  const targetsWith = targets.filter(t => (Array.isArray(t.refs?.[kind]) ? t.refs[kind] : []).length);
+  if (targetsWith.length && !opts.skipOverwriteConfirm) {
+    const action = copied.length
+      ? `用组1的 ${copied.length} 个${label}（连同单素材设置）替换后面 ${targetsWith.length} 个组中已有的${label}`
+      : `清空后面 ${targetsWith.length} 个组中已有的${label}`;
+    if (!confirm(`${action}？\n继续后这些组原有的${label}及其单独设置会被覆盖，提示词不会改变。`)) return;
+  } else if (!copied.length && !targetsWith.length) {
+    toast(`组1和所选组都没有${label}，无需同步`, 'ok', 3400);
+    return;
+  }
+  for (const t of targets) {
+    t.refs ||= { image: [], video: [], audio: [] };
+    t.refs[kind] = copied.map(r => cloneGroupSyncValue(r));
+    if (kind === 'audio') t.audio_ref_drive = !!source.audio_ref_drive;
+  }
+  saveProject({ settings: ctx.s });
+  renderGroups(source.id);
+  toast(`已将组1的${label}${copied.length ? `（${copied.length} 个，含单素材设置）` : ''}${kind === 'audio' ? '及音频驱动状态' : ''}同步到所选 ${targets.length} 个组`, 'ok', 6000);
+}
+function syncGroupQuickFieldToLater(field, source, onlyTargets = null) {
+  const ctx = _groupSyncContext(source, onlyTargets);
+  if (!ctx) return;
+  const targets = ctx.targets;
+  let message = '';
+  if (field === 'ratio') {
+    for (const t of targets) {
+      t.ratio = source.ratio;
+      // Match the normal 画面比例 dropdown behavior: keep auto mode at the
+      // target's current MP, or snap a fixed preset to the nearest MP preset
+      // of the new ratio. Otherwise groupCard normalization would immediately
+      // snap the ratio back to the old fixed size.
+      if (t.auto_size) {
+        t.size = computeH3Size(t.ratio, t.mp || 0.8);
+      } else {
+        const same = ALL_H3_SIZES.filter(v => nearestRatioKey(v) === t.ratio);
+        if (same.length) {
+          const targetMp = Number(t.mp) || nominalMpForSize(t.size);
+          const best = same.reduce((a, b) =>
+            Math.abs(nominalMpForSize(b) - targetMp) < Math.abs(nominalMpForSize(a) - targetMp) ? b : a);
+          t.size = best;
+          t.mp = nominalMpForSize(best);
+          t.auto_size = false;
+        } else {
+          t.auto_size = true;
+          t.size = computeH3Size(t.ratio, t.mp || 0.8);
+        }
+      }
+    }
+    message = `已将组1的画面比例 ${source.ratio || '（空）'} 同步到所选 ${targets.length} 个组（各组按自己的 MP 档位匹配新分辨率）`;
+  } else if (field === 'size') {
+    for (const t of targets) {
+      t.size = source.size;
+      t.mp = source.mp;
+      t.auto_size = !!source.auto_size;
+    }
+    message = `已将组1的分辨率 ${source.size || '（空）'}${source.auto_size ? '（自适应）' : ''} 同步到所选 ${targets.length} 个组`;
+  } else if (field === 'frames') {
+    const srcFrames = Number(source.frames) || 73;
+    let aligned = 0;
+    for (const t of targets) {
+      const next = t.seamless ? relayEffectiveFramesForNet(srcFrames) : srcFrames;
+      if (next !== srcFrames) aligned++;
+      t.frames = next;
+    }
+    message = aligned
+      ? `已将组1的有效成片时长同步到所选 ${targets.length} 个组（${aligned} 个无缝组按可用帧档位对齐）`
+      : `已将组1的有效成片时长 ${framesToSeconds(srcFrames).toFixed(2)}s 同步到所选 ${targets.length} 个组`;
+  } else if (field === 'seed') {
+    const mode = seedModeOf(source);
+    for (const t of targets) {
+      t.seed = source.seed ?? -1;
+      t.seed_mode = mode;
+    }
+    const shown = Number(source.seed) > 0 ? source.seed : -1;
+    message = `已将组1的 Seed ${shown}（${SEED_MODE_META[mode]?.label || mode}）同步到所选 ${targets.length} 个组`;
+  } else {
+    return;
+  }
+  saveProject({ settings: ctx.s });
+  renderGroups(source.id);
+  toast(message, 'ok', 5600);
+}
+function _targetHasAdvancedData(t) {
+  if (!t) return false;
+  if (t.adv_enabled && Object.values(t.adv_enabled).some(Boolean)) return true;
+  return ADV_MODULE_DEFS.some(m => m.fields.some(k => advHasValue(t[k])));
+}
+function syncGroupAdvancedToLater(source, onlyTargets = null, opts = {}) {
+  const ctx = _groupSyncContext(source, onlyTargets);
+  if (!ctx) return;
+  const targets = ctx.targets;
+  advEnsureState(source);
+  for (const t of targets) advEnsureState(t);
+  const existing = targets.filter(_targetHasAdvancedData);
+  if (existing.length && !opts.skipOverwriteConfirm) {
+    const ok = confirm(`将用组1的全部 Tela 官方高级功能（启用状态和保留参数）覆盖后面 ${existing.length} 个组已有的高级配置？\n提示词、基础参考素材、比例 / 分辨率 / 时长 / Seed 不会被改动；中间帧锚定也不会被同步。`);
+    if (!ok) return;
+  }
+  for (const t of targets) {
+    t.adv_enabled = cloneGroupSyncValue(source.adv_enabled);
+    for (const m of ADV_MODULE_DEFS) {
+      for (const key of m.fields) {
+        if (source[key] === undefined) delete t[key];
+        else t[key] = cloneGroupSyncValue(source[key]);
+      }
+    }
+  }
+  saveProject({ settings: ctx.s });
+  renderGroups(source.id);
+  toast(`已将组1的全部 Tela 官方高级功能（启用状态与参数）同步到所选 ${targets.length} 个组（不含中间帧锚定）`, 'ok', 6200);
+}
+
+function syncGroupSeamlessToLater(source, onlyTargets = null) {
+  const ctx = _groupSyncContext(source, onlyTargets);
+  if (!ctx || ctx.sourceIndex === 0) return;
+  const targets = ctx.targets;
+  const want = !!source.seamless;
+  for (const t of targets) {
+    const before = Number(t.frames) || 73;
+    t.seamless = want;
+    t.frames = want ? relayEffectiveFramesForNet(before) : snapFrames(before);
+  }
+  saveProject({ settings: ctx.s });
+  renderGroups(source.id);
+  toast(want
+    ? `已将本组的无缝衔接开启状态同步到所选 ${targets.length} 个组（帧数按各自可用档位对齐；自定义接力视频不复制）`
+    : `已将本组的无缝衔接关闭状态同步到所选 ${targets.length} 个组（帧数按普通档位对齐）`,
+    'ok', 6200);
+}
+
+function runGroupSyncSelection(key, source, targets, fromPicker = false) {
+  if (String(key).startsWith('ref-')) {
+    syncGroupRefsToLater(String(key).slice(4), source, targets, { skipOverwriteConfirm: fromPicker });
+  } else if (key === 'advanced') {
+    syncGroupAdvancedToLater(source, targets, { skipOverwriteConfirm: fromPicker });
+  } else if (key === 'seamless') {
+    syncGroupSeamlessToLater(source, targets);
+  } else {
+    syncGroupQuickFieldToLater(key, source, targets);
+  }
+}
+
+function requestGroupSync(key, source) {
+  const ctx = _groupSyncContext(source);
+  if (!ctx) return;
+  const info = GROUP_SYNC_INFO[key];
+  if (!info) return;
+  // With only two groups in the project there is exactly one possible target.
+  // Once the project has 3+ groups, always show the picker (even when a group
+  // near the end has only one later group), so the target list is explicit and
+  // never includes group 1 or groups before the current one.
+  if ((ctx.groups || []).length <= 2) {
+    runGroupSyncSelection(key, source, ctx.targets, false);
+    return;
+  }
+  const rows = ctx.targets.map(t => `<label class="sync-target-option">
+      <input type="checkbox" class="sync-target-cb" value="${escHtml(t.id)}" checked>
+      <span>第 ${ctx.groups.indexOf(t) + 1} 组 · ${escHtml(t.name || t.id || '未命名')}</span>
+    </label>`).join('');
+  const dialog = el(`<div class="col sync-target-dialog">
+    <h3>${escHtml(info.title)} — 选择目标组</h3>
+    <div class="muted sync-target-desc">${escHtml(info.description)}</div>
+    <div class="sync-target-toolbar">
+      <label class="sync-target-master"><input type="checkbox" class="sync-target-all" checked><span>全选</span></label>
+      <button type="button" class="btn small ghost sync-target-none">全部不选</button>
+      <span class="sync-target-count"></span>
+    </div>
+    <div class="sync-target-list" role="group" aria-label="选择要同步的生成组">${rows}</div>
+    <div class="sync-target-actions">
+      <button type="button" class="btn small ghost sync-target-cancel">取消</button>
+      <button type="button" class="btn ok sync-target-confirm">同步所选</button>
+    </div>
+  </div>`);
+  openModal(dialog);
+  const boxes = [...dialog.querySelectorAll('.sync-target-cb')];
+  const allCb = dialog.querySelector('.sync-target-all');
+  const countEl = dialog.querySelector('.sync-target-count');
+  const confirmBtn = dialog.querySelector('.sync-target-confirm');
+  const syncState = () => {
+    const n = boxes.filter(b => b.checked).length;
+    allCb.checked = n === boxes.length;
+    allCb.indeterminate = n > 0 && n < boxes.length;
+    countEl.textContent = `已选 ${n} / ${boxes.length} 组`;
+    confirmBtn.disabled = n === 0;
+    confirmBtn.textContent = n ? `同步所选（${n}）` : '同步所选';
+  };
+  allCb.onchange = () => {
+    const checked = allCb.checked;
+    boxes.forEach(b => { b.checked = checked; });
+    syncState();
+  };
+  dialog.querySelector('.sync-target-none').onclick = () => {
+    boxes.forEach(b => { b.checked = false; });
+    syncState();
+  };
+  boxes.forEach(b => { b.onchange = syncState; });
+  dialog.querySelector('.sync-target-cancel').onclick = () => closeModal();
+  confirmBtn.onclick = () => {
+    const ids = boxes.filter(b => b.checked).map(b => b.value);
+    const selected = ctx.targets.filter(t => ids.includes(t.id));
+    closeModal();
+    if (!selected.length) return;
+    runGroupSyncSelection(key, source, selected, true);
+  };
+  syncState();
+}
+
 function refreshRelaySourceLabels() {
   const s = st();
   document.querySelectorAll('.relay-box[data-relay-gid]').forEach(box => {
@@ -3586,6 +4140,13 @@ function renderGroupRefsAll() {
 function renderGroupRefs(g, wrap) {
   g.refs ||= { image: [], video: [], audio: [] };
   wrap.innerHTML = '';
+  const groups = st().gen_groups || [];
+  const isSyncSource = groups[0] === g && groups.length > 1;
+  const syncTitles = {
+    image: '把组1的图片参考（含每张图的 mp / :prompt / :w 等单独设置）同步到后续组',
+    video: '把组1的视频参考（含裁剪 / 帧率 / 分辨率 / 音轨 / :prompt / :w）同步到后续组',
+    audio: '把组1的音频参考及「音频驱动（口播）」状态同步到后续组',
+  };
   for (const kind of ['image', 'video', 'audio']) {
     const label = { image: '图片参考', video: '视频参考', audio: '音频参考' }[kind];
     const arr = g.refs[kind] ||= [];
@@ -3595,6 +4156,7 @@ function renderGroupRefs(g, wrap) {
     const sec = el(`<div class="ref-drop-sec" data-ref-kind="${kind}">
       <div class="ref-drop-head">
         <label>${label} (${arr.length}/${LIMITS[kind]}) · ${acc} &lt;${tagOf(kind)} n&gt;</label>
+        ${isSyncSource ? groupSyncButtonHtml(`ref-${kind}`, syncTitles[kind]) : ''}
         ${kind === 'video' ? '<span class="muted ref-head-tip">⚙ 设置可开关视频音轨</span>' : ''}
         ${isAudio ? `<label class="audio-drive-switch${driveOn ? ' on' : ''}" title="Tela 0.6.1 只能整组切换（不能对每个音频单独设置）。关闭：上传音频只作为音色/声线参考，按提示词台词生成；开启：上传音频直接作为口播音轨，人物按音频内容对口型（只允许 1 个音频参考）。">
           <input type="checkbox" class="audio-drive-cb" ${driveOn ? 'checked' : ''}>
@@ -4088,8 +4650,7 @@ function groupParamError(g, opts = {}) {
     if (Number(g.prefix_noise_aug) > 0) return 'Viggle Remake 不能与 prefix-noise-aug 同时使用';
   }
   const luMode = String(g.lu_mode || 'off');
-  if (luMode !== 'off' || g.lu_canvas?.path || g.lu_adapter) {
-    if (luMode === 'off') return 'Latent Upscaler 为关闭状态：请把模式选为「放大 + 精修」，或清空 TaoMate adapter / 参考超分源视频';
+  if (luMode && luMode !== 'off') {
     if (!['refine', 'split', 'upscale_only', 'same_size'].includes(luMode)) return 'Latent Upscaler 模式无效，请重新选择';
     if (luMode !== 'same_size' && !g.lu_model) return 'Latent Upscaler 需要选择放大器模型（把模型放到 models/latent_upscale_models/ 后刷新）';
     if (g.remake_enabled) return 'Latent Upscaler 不能与 Viggle Remake 同时使用';
@@ -4099,19 +4660,19 @@ function groupParamError(g, opts = {}) {
     if (g.extend_video?.path || g.seamless) return 'Latent Upscaler 暂不与 Extend 续写/无缝接力同时使用';
     if (g.control_enabled && luMode !== 'upscale_only') return 'Latent Upscaler 的 split/refine/same_size 模式不能与 ControlNet 同时使用；可改用“只放大 latent”模式';
     if (luMode === 'split' && g.win_enabled) return 'Latent split 两阶段模式不能与长视频窗口化同时使用';
-    const luModelName = String(g.lu_model || '').split(/[\\/]/).pop();
-    const taoUps = (models && models.taomate_upsamplers) || [];
-    const looksTaoUp = taoUps.some(f => f.name === luModelName) ||
-      /(^|[^a-z])(upsampler|taomate|refvsr)([^a-z]|$)/i.test(luModelName);
-    const taoRequested = looksTaoUp || !!g.lu_adapter || !!g.lu_canvas?.path;
-    if (taoRequested) {
-      if (luMode !== 'refine') return 'TaoMate-RefVSR / 参考超分需要把 Latent Upscaler 模式设为「放大 + 精修」';
-      if (!looksTaoUp) return 'TaoMate-RefVSR 需要把放大器模型选为 upsampler.safetensors（或点「应用 TaoMate-RefVSR 推荐参数」）';
-      if (!g.lu_adapter) return 'TaoMate-RefVSR 需要选择 adapter LoRA（或点「应用 TaoMate-RefVSR 推荐参数」）';
-      if (g.lu_steps !== undefined && g.lu_steps !== null && String(g.lu_steps).trim() !== '') {
-        const stp = Number(g.lu_steps);
-        if (stp !== 1 && stp !== 2) return 'TaoMate-RefVSR 的阶段 2 步数只能是 1 或 2';
+    const looksTaoUp = luMode !== 'same_size' && isTaoMateUpsampler(g.lu_model);
+    if (luMode === 'refine') {
+      const taoRequested = looksTaoUp || !!g.lu_adapter || !!g.lu_canvas?.path;
+      if (taoRequested) {
+        if (!looksTaoUp) return 'TaoMate-RefVSR 需要把放大器模型选为 upsampler.safetensors（或点「应用 TaoMate-RefVSR 推荐参数」）';
+        if (!g.lu_adapter) return 'TaoMate-RefVSR 需要选择 adapter LoRA（或点「应用 TaoMate-RefVSR 推荐参数」）';
+        if (g.lu_steps !== undefined && g.lu_steps !== null && String(g.lu_steps).trim() !== '') {
+          const stp = Number(g.lu_steps);
+          if (stp !== 1 && stp !== 2) return 'TaoMate-RefVSR 的阶段 2 步数只能是 1 或 2';
+        }
       }
+    } else if (looksTaoUp) {
+      return 'TaoMate-RefVSR / 参考超分需要把 Latent Upscaler 模式设为「放大 + 精修」';
     }
     if (luMode === 'refine' || luMode === 'same_size') {
       const d = Number(g.lu_denoise);
@@ -4121,40 +4682,32 @@ function groupParamError(g, opts = {}) {
       const m = /^\s*(\d+)\s*\+\s*(\d+)\s*$/.exec(String(g.lu_split || ''));
       if (!m) return 'Latent split 需要填写 S1+S2，例如 6+2';
       const total = Number(m[1]) + Number(m[2]);
-      let current = 0;
-      if (s.custom_knots_enabled) {
-        const ck = _parseCustomKnots(s.custom_knots);
-        if (ck.ok) current = ck.steps;
-      } else {
-        const kn = computeKnots(s.scheduler_preset, s.steps || 6, s.scheduler || '12/3');
-        current = kn ? kn.split(',').length - 1 : (parseInt(s.steps, 10) || 0);
-      }
+      const current = currentSamplingSteps();
       if (current !== total) return `Latent split 需要本组总步数 = S1+S2 = ${total}（当前 ${current} 步）；请把项目采样步数改为 ${total}，或改用精修/只放大模式`;
     }
-    if (g.lu_size !== undefined && g.lu_size !== null && String(g.lu_size).trim() !== '') {
-      if (luMode === 'same_size') return '同尺寸精修（same_size）不需要目标尺寸，请清空 size';
-      const m = /^\s*(\d+)\s*[xX]\s*(\d+)\s*$/.exec(String(g.lu_size));
-      if (!m) return 'Latent 目标尺寸格式应为 WxH，例如 960x544';
-      const w = Number(m[1]), h = Number(m[2]);
-      if (w <= 0 || h <= 0 || w % 32 !== 0 || h % 32 !== 0) return 'Latent 目标尺寸的宽高必须都是 32 的倍数';
+    if (luMode !== 'same_size') {
+      if (g.lu_size !== undefined && g.lu_size !== null && String(g.lu_size).trim() !== '') {
+        const m = /^\s*(\d+)\s*[xX]\s*(\d+)\s*$/.exec(String(g.lu_size));
+        if (!m) return 'Latent 目标尺寸格式应为 WxH，例如 960x544';
+        const w = Number(m[1]), h = Number(m[2]);
+        if (w <= 0 || h <= 0 || w % 32 !== 0 || h % 32 !== 0) return 'Latent 目标尺寸的宽高必须都是 32 的倍数';
+      }
+      if (g.lu_scale !== undefined && g.lu_scale !== null && String(g.lu_scale).trim() !== '') {
+        const sc = Number(g.lu_scale);
+        if (!Number.isFinite(sc) || sc <= 0) return 'Latent 放大倍率需要为正数';
+        if (g.lu_size !== undefined && g.lu_size !== null && String(g.lu_size).trim() !== '') return 'Latent 目标尺寸 size 与放大倍率 scale 只能填一个';
+      }
     }
-    if (g.lu_scale !== undefined && g.lu_scale !== null && String(g.lu_scale).trim() !== '') {
-      if (luMode === 'same_size') return '同尺寸精修（same_size）不需要放大倍率，请清空 scale';
-      const sc = Number(g.lu_scale);
-      if (!Number.isFinite(sc) || sc <= 0) return 'Latent 放大倍率需要为正数';
-      if (g.lu_size !== undefined && g.lu_size !== null && String(g.lu_size).trim() !== '') return 'Latent 目标尺寸 size 与放大倍率 scale 只能填一个';
+    if (luMode === 'refine' || luMode === 'same_size') {
+      if (g.lu_steps !== undefined && g.lu_steps !== null && String(g.lu_steps).trim() !== '') {
+        const stp = Number(g.lu_steps);
+        if (!Number.isInteger(stp) || stp < 1 || stp > 1000) return 'Latent 阶段 2 步数需要是 1–1000 的整数';
+      }
     }
-    if (g.lu_steps !== undefined && g.lu_steps !== null && String(g.lu_steps).trim() !== '') {
-      if (luMode === 'split') return 'Latent split 模式用 S1+S2，不能另填阶段 2 步数（请清空 steps）';
-      if (luMode === 'upscale_only') return '只放大 latent 模式没有阶段 2 采样，请清空 steps';
-      const stp = Number(g.lu_steps);
-      if (!Number.isInteger(stp) || stp < 1 || stp > 1000) return 'Latent 阶段 2 步数需要是 1–1000 的整数';
-    }
-    if (String(g.lu_sampler || '').trim() && luMode === 'upscale_only') return '只放大 latent 模式没有阶段 2 采样器，请清空 sampler';
-    if (g.lu_spark_warmup !== undefined && g.lu_spark_warmup !== null && String(g.lu_spark_warmup).trim() !== '') {
+    if (luMode !== 'upscale_only'
+      && g.lu_spark_warmup !== undefined && g.lu_spark_warmup !== null && String(g.lu_spark_warmup).trim() !== '') {
       const wm = Number(g.lu_spark_warmup);
       if (!(wm >= 0 && wm <= 1)) return '阶段 2 Spark warmup 需要在 0–1 之间';
-      if (luMode === 'upscale_only') return '只放大 latent 模式没有阶段 2，请清空 Spark warmup';
     }
   }
   if (g.seamless && g.extend_video?.path) return '“无缝衔接”与自定义 Extend 续写只能二选一，请关闭其中一个';
@@ -4444,8 +4997,8 @@ function buildGroupParams(g) {
     params.latent_upscaler = base + (parts.length ? ':' + parts.join(':') : '');
     // Not sent to Tela directly; the Ccc job runner loads this adapter as the
     // only LoRA for the job (official TaoMate: --lora none --lora adapter:1.0).
-    if (g.lu_adapter) params.refvsr_adapter = g.lu_adapter;
-    if (g.lu_canvas?.path) params.canvas = g.lu_canvas.path;
+    if (luMode === 'refine' && g.lu_adapter) params.refvsr_adapter = g.lu_adapter;
+    if (luMode === 'refine' && g.lu_canvas?.path) params.canvas = g.lu_canvas.path;
   }
   if (g.anyflow_mode) {
     const af = anyflow2Config(g.anyflow_mode);

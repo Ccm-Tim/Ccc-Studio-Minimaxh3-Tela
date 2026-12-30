@@ -712,6 +712,38 @@ pre.log {
 /* per-group Tela live preview (small pane at right of quick settings) */
 .g-quicksettings { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px; }
 .g-quick-main { flex: 1 1 520px; min-width: 0; }
+.g-field-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-bottom: 3px; }
+.g-field-head > label { margin-bottom: 0; }
+.grp-sync-btn {
+  display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto;
+  padding: 1px 7px; border: 1px solid rgba(79,140,255,.42); border-radius: 6px;
+  background: rgba(79,140,255,.10); color: var(--acc); font: inherit;
+  font-size: calc(10px * var(--ui-scale, 1)); font-weight: 600; line-height: 1.5;
+  white-space: nowrap; cursor: pointer;
+}
+.grp-sync-btn:hover { border-color: var(--acc); background: rgba(79,140,255,.20); }
+.grp-sync-btn:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.adv-details > summary .grp-sync-btn { margin-left: 2px; }
+.sync-target-dialog { width: min(560px, 92vw); gap: 10px; }
+.sync-target-dialog > h3 { margin: 0; }
+.sync-target-desc { line-height: 1.65; }
+.sync-target-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.sync-target-master { display: inline-flex; align-items: center; gap: 6px; margin: 0; color: var(--txt); cursor: pointer; }
+.sync-target-master input { width: 16px; height: 16px; margin: 0; accent-color: var(--acc); }
+.sync-target-count { margin-left: auto; color: var(--txt2); font-size: calc(11px * var(--ui-scale, 1)); white-space: nowrap; }
+.sync-target-list {
+  display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow: auto; padding: 4px;
+  border: 1px solid var(--line); border-radius: 9px; background: var(--bg);
+}
+.sync-target-option {
+  display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--bg3);
+  color: var(--txt); font-size: calc(12px * var(--ui-scale, 1)); line-height: 1.4;
+  cursor: pointer;
+}
+.sync-target-option:hover { border-color: var(--acc); }
+.sync-target-option input { width: 16px; height: 16px; max-width: 16px; margin: 0; flex: 0 0 16px; accent-color: var(--acc); }
+.sync-target-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
 .g-live-preview { flex: 0 0 172px; min-width: 148px; max-width: 220px; display: flex; flex-direction: column; gap: 5px; }
 .glp-shot { position: relative; display: block; width: 100%; aspect-ratio: 16 / 9; margin: 0; padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 9px; background: #05080d; color: var(--txt2); text-align: center; cursor: zoom-in; }
 .glp-shot:hover { border-color: var(--acc); }
@@ -1365,5 +1397,13 @@ html[data-theme="light"] .ui-theme-btn.active { background: #f1f6ff; }
 .adv-field input, .adv-field select { width: 100%; }
 .adv-field label { display: block; margin-bottom: 3px; }
 .adv-hint { font-size: calc(10.5px * var(--ui-scale, 1)); line-height: 1.5; }
+/* Latent Upscaler mode-gated fields: retain values but keep unsupported ones inactive. */
+.adv-field.lu-field-off, .adv-file.lu-field-off { opacity: .5; }
+.adv-field.lu-field-off input, .adv-field.lu-field-off select,
+.adv-file.lu-field-off button, .adv-file.lu-field-off input { cursor: not-allowed; }
+.adv-field.lu-field-off > label::after, .adv-file.lu-field-off .adv-file-label::after {
+  content: " · 本模式不使用";
+  color: var(--txt2); font-weight: 400; font-size: calc(10px * var(--ui-scale, 1));
+}
 .adv-check { display: flex; align-items: flex-start; gap: 6px; font-size: calc(11.5px * var(--ui-scale, 1)); cursor: pointer; line-height: 1.45; }
 .adv-check input { margin-top: 2px; flex: 0 0 auto; }

@@ -6,7 +6,7 @@
 
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 推理引擎的本地 AI 视频创作工作台：项目工作台（Ccc Studio）+ 旧 WebUI 备用入口。生成、参考素材、实时预览、剪辑、合并、超分对比都在本地运行；不需要安装 Python/CUDA 运行环境，使用完整 Windows 包解压即可。
 
-- 当前公开版本：**v0.1.12**（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前公开版本：**v0.1.13**（见 [CHANGELOG.md](CHANGELOG.md)）
 - 仓库：<https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela>
 - 模型放置说明：[models/README.md](models/README.md)
 
@@ -16,7 +16,7 @@
 
 到仓库的 **[Releases](https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela/releases)** 页面下载：
 
-- `Ccc-Studio-Minimaxh3-Tela-v0.1.12-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 0.6.1 通用引擎（sm_86/89/120）、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
+- `Ccc-Studio-Minimaxh3-Tela-v0.1.13-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 0.6.1 通用引擎（sm_86/89/120）、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
 - 仓库源码（本页的 Code / zip）：只有程序代码、图标、启动脚本和文档，方便查看和 Review；需要自己准备运行环境。
 - 较大的运行库二进制因为 GitHub 单文件大小限制，不放进 Git，只放在 Releases。
 
@@ -104,7 +104,7 @@ models/
 - **采样参数同组编辑**：模型设置里 `K采样器 / steps / CFG` 同一行，`Shift` 的常用预设下拉和自定义输入框并排；CFG 可填 1.0 等数值并真正提交（>1 需配负向词）；Shift 预设为 `标准 12/3 / 轻快 6/3 / 平滑 15/3 / 电影感 17/3`。Shift 对默认、simple / karras / exponential / beta57 / beta 及自定义 Sigma 生效（前 5 个预设的 video 值用于 knots；自定义 Sigma 不重算 video sigma，但 Shift 仍用于音频映射）；simple_shift6 与 H3 渐进 V2 为固定曲线，会覆盖 Shift。下方「怎么设置？」可折叠，展开显示 Tela 默认 Pika H3 Flex（lcm/6步/CFG1）、DMAD 8-step（lcm/8步/CFG1/Shift12/2）、LightX2V Turbo Ref2VA v1.0 768p（euler/8步/CFG1/Shift6/3）三套配方。
 - **自动输出命名**：新视频/图片默认保存为 `H3CSVideoYYYY-MM-DD-NN.mp4` / `H3CSImageYYYY-MM-DD-NN.png`（如 `H3CSVideo2026-12-25-01.mp4`）。任务队列弹窗顶部可开关自动命名、修改视频/图片前缀并实时预览；编号入队时预占并持久化，每日从 01 开始，并发/重启不重名，旧作品不改名。悬停任务队列的渲染任务卡片/进度条会显示已提交参数框：分辨率、时长、画面比例、主模型、采样器、调度器与 Shift、步数；自定义 Sigma 任务还显示完整 sigma 序列，鼠标移开即隐藏。
 - **Cobijada H3 Hybrid · H3 渐进 V2**：「调度器预设」中的 `H3 渐进 V2（Cobijada：er_sde / 15 步 / CFG 1）` 会套用 er_sde、15 步、CFG 1 并清空加速/风格 LoRA（适合 Cobijada 的 Tela 兼容副本）；初始测试 16 节点 V2 曲线用于该精炼模型，普通模型继续使用各自原设置。
-- **视频生成组**：每组独立提示词、参考素材、画面比例、分辨率、时长/MP、Seed、模型与采样设置；支持组折叠、图钉固定、拖拽排布和宽屏自适应。
+- **视频生成组**：每组独立提示词、参考素材、画面比例、分辨率、时长/MP、Seed、模型与采样设置；支持组折叠、图钉固定、拖拽排布和宽屏自适应。支持「全部展开 / 全部收起」（固定的组保持展开）；展开、收起及切换无缝衔接不再重建整组列表，长项目操作不会跳回前组。有第2组后，组1的图片/视频/音频参考（含每个素材的 mp / :prompt / :w、裁剪、帧率、音轨等设置）、画面比例、分辨率、时长、Seed 和整套 Tela 官方高级功能旁都有「同步」按钮：项目总生成组数达到 3 个及以上时会先弹出选择框，可用全选、全部不选或只勾选部分后续组，只同步所选组和对应项，不复制提示词。第2组起且后面还有组时，「无缝衔接」旁也有「同步」，只列出本组之后的组（不含组1、本组或更早组），同步开/关状态并自动对齐帧档位，不复制自定义接力视频。
 - **参考素材**：图片、视频、音频三类参考；支持点击多选上传，也支持从资源管理器把文件拖到对应区域自动上传（高亮提示、同类/数量校验、拖入外部文件不会让浏览器打开文件）。视频可裁剪选区、限分辨率，并在 ⚙ 中通过「是否参考视频音频」决定保留或剥离视频音轨（默认保留）。音频参考区新增「**音频驱动（口播）**」开关：默认关闭时只作为音色/声线参考，人物用该声音说提示词里的台词（Tela `audio=generate`）；开启后上传音频直接作为口播/对嘴型音轨（Tela `audio=forced`）。该开关只配合 1 个音频参考；多个音频参考应关闭开关，用作多说话人音色参考。Tela 0.6.1 的 `audio` 是整条音轨的全局模式，**不支持同一次生成里一部分音频口播、另一部分音频只作音色参考**；这种混合需求需要分两次生成/分段后再合并，或先在外部预混一条最终音轨，再整组作为口播音频输入。
 - **提示词素材标签**：`<Picture n>`、`<Video n>`、`<Audio n>` 内联显示素材小预览，可点击插入。
 - **生成组实时预览**：右侧小窗显示 Tela 实时帧并显示进度/等待/无帧原因/完成/失败；点击放大居中，再点或 Esc 缩回。自动预算按本机物理内存自适应（32GB→320MB，内存越大额度越高），超过预算自动关闭并可风险确认后强制用 `linear` 轻量预览；不修改正在运行的任务。
@@ -117,7 +117,7 @@ models/
 - **高级功能逐卡启用、已启用摘要与应用/校验**：每组「🧪 Tela 官方高级功能」中的 19 张卡片（窗口化与 `prefix-noise-aug` 拆为两张独立卡）右上角都有「启用」开关。关闭卡片时自动收起为紧凑标题栏，说明和参数区隐藏并禁用，但已填的模式、模型、文件、数值和选项完整保留；关闭项**不会提交、不会参与校验**，重新启用后卡片原地展开并恢复全部参数。启用卡片全宽展开，参数区用多列网格排列；未启用卡片保持紧凑标题栏。面板顶部「已启用摘要」实时列出真正启用的模块及关键模式，并单独列出“未启用但保留”；「✓ 应用并校验本组高级设置」会立即保存本组设置并校验已启用模块，在按钮下方反馈“已保存并应用/校验通过”、缺少什么或哪些启用模块当前不会生效；修改后会提示“尚未重新校验”。提交生成、原生多镜头、批量 Guide、Latent 交接和 Request 快照都会使用同一套有效模块状态。旧项目没有开关字段时按旧版“填写或勾选即生效”的规则一次性推断，之后以显式开关为准；每组独立保存。音频卡片只控制这里的模式/外部音轨/Dub 覆盖：关闭不会禁用基础音频，也不会改变参考区的「音频驱动（口播）」；只有本卡启用时 `none` 才静音。**潜空间放大**的模式列表已移除“关闭”，不想二采时直接关闭卡片；TaoMate 推荐参数按钮需在已启用的卡片中使用。页面 `projects.js?v=131` / `style.css?v=46`；无头测试在临时项目的旧格式数据上确认 A 组推断启用 10 项、B 组 19 项，关闭 latent 后卡片高度从约 435px 降到 87px、模式/模型/denoise/步数/倍率仍在但任务不再带 `latent_upscaler`，重新启用后恢复 `--latent-upscaler ...:denoise=0.5:steps=4:x2`；关闭音频高级覆盖恢复 `audio=generate`，关闭 Spark/编码后组级 `spark_warmup`/`spark_min_rows`/`video_codec`/`video_preset` 不再提交，关闭的 19 个模块字段全部保留，刷新后显式关闭状态不会被旧字段重新推断覆盖；原生多镜头、批量 Guide、Latent 导出和 Request 快照在 B 组全关后均不再被隐藏字段拦截；60 项检查全部通过、0 JS 异常。
 - **Tela 官方高级生成（每组可折叠面板「🧪 Tela 官方高级功能」）**：在 Ccc Studio 主工作台内直接使用首帧/尾帧与 `keyframe-until`、视频 `Extend` 续写（锁定帧数/起始帧位/:tail/:no-audio/:soft）、ControlNet 结构控制（姿态/深度/线稿，强度与起止）、局部重绘/FaceFix（画布、遮罩反相/扩张/羽化、denoise、diff-diffusion、保留画布原声、`--dub` 仅配音）、长视频窗口化、独立的前缀噪声增强 `prefix-noise-aug` 卡片、音频模式（自动/生成/强制/不使用/外部音轨与区间；独立音频参考由参考区的「音频驱动（口播）」开关控制）、Guidance/SLG（Dial 需自备 dial 权重）。冲突组合会在提交前提示；模型要求见 [models/README.md](models/README.md)。
 - **Viggle Remake 换人 / 视频编辑（每组高级面板「🎭 Viggle Remake」）**：选择 Remake 专用模型（INT8/INT4 swap 或 edit），本组「视频参考」作为 guide 视频、至少 1 张图片参考或视觉 RefMod；guide 视频需带音轨且帧数 ≥ 输出帧数。生成时自动采用 euler / 6 步 / CFG 1 / 官方 knots / `audio=forced` / `keyframe-until` 默认 0.9（可在首帧/尾帧卡片覆盖）/ `spark=on`，临时切换 Remake 模型和量化并停用项目 LoRA，下一组自动恢复项目原模型。支持首帧/尾帧、中间帧锚定（pins，Edit 常用）。
-- **潜空间放大 / 两阶段精修（每组高级面板「🧠 潜空间放大」）**：启用该卡片后支持 `--latent-upscaler` 的 refine（放大 + denoise 精修）、split（S1+S2 两阶段，总步数需匹配）、upscale_only（只放大 latent）与 same_size（`none:denoise` 同尺寸精修）；可设目标尺寸/倍率、阶段 2 步数与采样器。关闭该卡片即停用并保留全部字段，不需要清空参数；模式列表里不再有“关闭”选项。与 Remake、FaceFix、Dub、局部重绘、Extend 及部分 ControlNet/窗口化组合互斥，提交前校验。
+- **潜空间放大 / 两阶段精修（每组高级面板「🧠 潜空间放大」）**：启用该卡片后支持 `--latent-upscaler` 的 refine（放大 + denoise 精修）、split（S1+S2 两阶段，总步数需匹配）、upscale_only（只放大 latent）与 same_size（`none:denoise` 同尺寸精修）；可设目标尺寸/倍率、阶段 2 步数与采样器。选择模式后，与当前模式无关的字段自动灰显、显示「本模式不使用」并禁止输入，保留原值但不提交、不参与校验；模式下方的「加载默认参数」会按当前模式填入可用默认值，split 的 S1+S2 会按项目当前总步数自动计算，TaoMate 模型会自动匹配 steps=2 与 adapter。关闭该卡片即停用并保留全部字段，不需要清空参数；模式列表里不再有“关闭”选项。与 Remake、FaceFix、Dub、局部重绘、Extend 及部分 ControlNet/窗口化组合互斥，提交前校验。
 - **TaoMate-RefVSR 参考引导超分（TaoMate-RefVSR）**：在每组已启用的「🧠 潜空间放大」里可一键套用 TaoMate 推荐参数（`upsampler.safetensors` + `adapter.safetensors`，refine / denoise 0.5 / steps 2 / x2），支持上传「参考超分源视频」对已有视频做 RefVSR 2K 超分（自动锁定画布原声、按源视频同步本组帧数）。需要 Ref2VA 主模型；本组只加载 TaoMate adapter LoRA，下一组自动恢复项目 LoRA。模型放置与哈希见 [models/README.md](models/README.md)。
 - **Latent 两阶段交接与解码（Tela CLI）**：视频生成组顶栏新增「🧬 Latent 交接」。可从兼容的生成组导出完整 latent（`decode=off`）或早停半程（`--stop-after-step k`，可同时 `--stop-preview`）；早停半程在「已有 latent」里点「续跑后半程」（`--resume-step k`）继续到结束，完整 latent 可点「解码为视频」（`tela decode`）。文件存入 `projects/<项目>/latents/`，同名 JSON sidecar 保存实际 seed、采样/参考参数、模型 profile 与早停步数；续跑严格复用该快照，不受之后项目设置影响。由于 Tela HTTP 明确拒绝 `decode=off`/`stop-after-step`，这些任务使用 `tela render`/`tela decode` CLI，执行前释放 serve 的显存与内存权重。首版限制：多镜头、无缝接力、Remake、Dub、Latent Upscaler/TaoMate 不可导出；早停还不支持 ControlNet、局部重绘/FaceFix、Extend、窗口化、prefix-noise-aug，音频须为 generate 或 none。
 - **Request 快照与精确重采样（`--save-request` / `--request`）**：在「🧬 Latent 交接」导出完整 latent 或早停时勾选「同时保存 Request 快照」，Ccc 会把 Tela 解析后的文本/参考条件快照写入 `projects/<项目>/requests/<job>.safetensors`，并生成同名 JSON 侧车（`ccc-request-v1`，记录原始 seed、总步数、模型 profile 与实际 CLI 模型/运行参数 `replay_args`）。新增 `GET /api/projects/{pid}/requests` 与 `latent_mode=request`；「Request 快照（本项目）」卡片列出快照，点「精确重新采样为 latent」调用 `tela render --request`，跳过 Qwen3-VL 文本/参考编码，复用快照内固化的 seed/噪声、步数、采样器、CFG、位移与调度，输出完整 latent 到 `latents/`，可再解码。Tela 0.6.1 的 `--request` 只写 video latent，解码结果为**无音轨**视频；需要声音请使用原导出/早停 latent。`--save-request` 不支持窗口化（Tela 限制）以及 ControlNet/FaceFix（本工作台按能力拦截）。另修复 `tela_client.build_render_cli_args` 把 `refs` 误传成 `--refs` 的问题，使带参考素材的 latent 导出真正可用。
