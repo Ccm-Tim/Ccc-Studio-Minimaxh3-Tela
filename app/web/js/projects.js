@@ -1,5 +1,5 @@
 // 🎬 项目视频工作台 — 项目卡片墙 → 项目内页（生成 + 排序 + 剪辑 + 合并输出）
-import { api } from './api.js?v=18';
+import { api } from './api.js?v=22';
 import { el, toast, openModal, closeModal, framesToSeconds, secondsToFrames, snapFrames, mediaUrl,
          wireRefDrag, pushUploadingRef, finishUploadingRef, computeKnots } from './components.js?v=8';
 import { createPromptEditor, refreshPromptEditor, insertPromptAsset, syncPromptEditor } from './components/prompt_editor.js?v=1';
@@ -444,7 +444,6 @@ let models = null;
 let engineDefaults = {};
 let refmods = null;
 let jobs = [];
-let dragId = null;
 let saveT = null;
 let _pendingPatch = null;
 let _saveLoopPromise = null;
@@ -452,6 +451,23 @@ let _saveState = 'saved';
 let _lastSavedAt = 0;
 let _lastSaveError = '';
 let _saveErrToasted = false;
+const AUTOSAVE_KEY = 'ccc.studio.autosave.v1';
+const AUTOSAVE_MODES = ['each', 'delay', 'manual'];
+function _normAutoSavePrefs(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const mode = AUTOSAVE_MODES.includes(r.mode) ? r.mode : 'each';
+  let minutes = Number(r.delayMinutes);
+  if (!Number.isFinite(minutes)) minutes = 5;
+  minutes = Math.max(0.01, Math.min(1440, Math.round(minutes * 100) / 100));
+  return { mode, delayMinutes: minutes };
+}
+function _readAutoSavePrefs() {
+  try {
+    return _normAutoSavePrefs(JSON.parse(localStorage.getItem(AUTOSAVE_KEY) || '{}'));
+  } catch { return _normAutoSavePrefs({}); }
+}
+let _autoSavePrefs = _readAutoSavePrefs();
+let _lastAutoSaveChangeAt = 0;
 let mergedItems = [];
 let mergedSelected = '';
 let _mergedTop = '';
@@ -464,6 +480,56 @@ let queuePanelOpen = false;
 let queueAutoFree = false;
 let outputNaming = { enabled: true, video_prefix: 'H3CSVideo', image_prefix: 'H3CSImage' };
 let _clipsSig = '';    // 片段列表数据签名：轮询时没变化就不重建 DOM（防缩略图闪烁）
+const TL_FPS = 24;
+const TL_ZOOM_MIN = 1;
+const TL_ZOOM_MAX = 1600;
+const _TL_RULER_STEPS = [
+  1, 2, 3, 4, 6, 8, 12,
+  24, 48, 72, 96, 120, 144, 240, 360, 480, 720, 1080, 1440,
+  2880, 4320, 5760, 7200, 8640, 14400, 21600, 28800, 43200, 64800, 86400,
+  172800, 259200, 345600, 518400, 691200, 1036800, 2073600,
+];
+const _TL_RULER_MIN_PX = 56;
+let _tlPlayheadFrame = 0;
+let _tlSelectedClipId = '';
+let _tlSelectedClipIds = new Set();
+let _tlSelectionAllowEmpty = false;
+let _tlPxPerSec = 90;
+let _tlSnap = true;
+let _tlToolMode = 'select';
+let _tlToolCtx = null;
+let _tlClipboard = [];
+let _tlSelectedExtra = null;
+let _tlScrollLeft = 0;
+const _tlMeta = new Map();          // output_path -> /api/probe_video info
+const _tlMetaPending = new Map();
+let _tlMetaRefreshTimer = 0;
+let _tlHistory = { pid: null, undo: [], redo: [] };
+let _tlInspectorTab = 'info';   // 画面/音频/变速/调色/标记/片段信息
+let _tlVideoSubtab = 'basic';   // 基础/蒙版/抠图
+let _clipIdSeq = 0;
+let _tlPreviewVideo = null;
+let _tlPreviewRaf = 0;
+let _tlPreviewCleanup = null;
+let _tlPreviewAudios = [];
+function _tlStopPreviewAudio() {
+  for (const a of _tlPreviewAudios) {
+    try { a.pause(); } catch { /* */ }
+  }
+  _tlPreviewAudios = [];
+}
+const _tlThumbCache = new Map();       // "<path>|<frame>" -> data URL ("" = failed)
+const _tlThumbPending = new Map();
+const _tlThumbQueue = [];
+let _tlThumbActive = 0;
+const _TL_WAVE_BUCKETS = 4096;
+const _tlWaveCache = new Map();        // path -> { peaks, duration } | null
+const _tlWavePending = new Map();
+const _tlWaveQueue = [];
+let _tlWaveActive = 0;
+let _tlWaveCtx = null;
+const _tlWavePathCache = new Map();    // path|start|end|columns -> { n, d }
+let _modelFloat = null;
 let _queueSig = '';    // 队列面板数据签名：同上
 let _jobTipId = '';
 let _jobTipAnchor = null;
@@ -519,23 +585,39 @@ function _saveClock(ts) {
   const d = new Date(ts);
   return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
+function _autoSaveMinutesLabel() {
+  const n = Number(_autoSavePrefs.delayMinutes) || 5;
+  if (Number.isInteger(n)) return String(n);
+  return String(Math.round(n * 100) / 100).replace(/0+$/, '').replace(/\.$/, '');
+}
+function _autoSaveDirtyLabel() {
+  if (_autoSavePrefs.mode === 'manual') return '有改动 · 需手动保存';
+  if (_autoSavePrefs.mode === 'delay') return `有改动 · 延迟 ${_autoSaveMinutesLabel()} 分钟自动保存`;
+  return '有改动待保存';
+}
+function _autoSaveModeTitle() {
+  if (_autoSavePrefs.mode === 'manual') return '手动保存：点击「保存当前设置」或按 Ctrl+S';
+  if (_autoSavePrefs.mode === 'delay') return `自动保存：改动后等待 ${_autoSaveMinutesLabel()} 分钟`;
+  return '自动保存：每次修改后自动保存';
+}
 function setSaveUI(state) {
   _saveState = state;
   const label = state === 'saving' ? '正在保存…'
-    : state === 'dirty' ? '有改动待保存'
+    : state === 'dirty' ? _autoSaveDirtyLabel()
     : state === 'error' ? '保存失败，可重试'
     : `已保存${_lastSavedAt ? ' · ' + _saveClock(_lastSavedAt) : ''}`;
   document.querySelectorAll('[data-save-state]').forEach(node => {
     node.className = `save-state ${state}`;
     const t = node.querySelector('.save-label');
     if (t) t.textContent = label;
+    node.title = _autoSaveModeTitle();
   });
   const btn = document.getElementById('p-save');
   if (btn) {
     btn.disabled = state === 'saving';
     btn.textContent = state === 'saving' ? '⏳ 保存中…'
       : state === 'error' ? '↻ 重试保存当前设置' : '💾 保存当前设置';
-    btn.title = '立即保存当前项目的全部设置（Ctrl+S）';
+    btn.title = `立即保存当前项目的全部设置（Ctrl+S）· ${_autoSaveModeTitle()}`;
   }
 }
 async function _drainSave() {
@@ -576,25 +658,56 @@ async function _drainSave() {
   _saveErrToasted = false;
   setSaveUI('saved');
 }
+function _autoSaveDelayMs() {
+  if (_autoSavePrefs.mode === 'delay') {
+    return Math.max(10, Math.round(_autoSavePrefs.delayMinutes * 60000));
+  }
+  return 450;
+}
+function _scheduleAutoSaveFromLastChange() {
+  clearTimeout(saveT); saveT = null;
+  if (!_pendingPatch || _autoSavePrefs.mode === 'manual') return;
+  let delay = _autoSaveDelayMs();
+  if (_autoSavePrefs.mode === 'delay') {
+    delay = Math.max(0, _lastAutoSaveChangeAt + delay - Date.now());
+  }
+  saveT = setTimeout(() => { saveT = null; flushSave(); }, delay);
+}
+function _writeAutoSavePrefs(patch) {
+  _autoSavePrefs = _normAutoSavePrefs({ ..._autoSavePrefs, ...patch });
+  try { localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(_autoSavePrefs)); } catch { /* private mode */ }
+  if (_pendingPatch) {
+    _lastAutoSaveChangeAt = Date.now();
+    _scheduleAutoSaveFromLastChange();
+  }
+  setSaveUI(_saveState);
+  return _autoSavePrefs;
+}
 function flushSave() {
   clearTimeout(saveT); saveT = null;
   if (!_saveLoopPromise) {
     _saveLoopPromise = _drainSave().finally(() => {
       _saveLoopPromise = null;
-      // 保存期间若又产生改动：继续自动保存（失败状态等用户点按钮/下次改动）
-      if (_pendingPatch && _saveState !== 'saving' && _saveState !== 'error') {
-        saveT = setTimeout(() => flushSave(), 350);
+      // 保存期间若又产生改动：按当前自动保存策略继续处理
+      if (_pendingPatch) {
+        if (_autoSavePrefs.mode === 'manual') {
+          if (_saveState !== 'error') setSaveUI('dirty');
+        } else if (_saveState !== 'saving' && _saveState !== 'error') {
+          _scheduleAutoSaveFromLastChange();
+        }
       }
     });
   }
   return _saveLoopPromise;
 }
 function saveProject(patch) {
-  // 合并待发送 patch，避免旧的 500ms 防抖把 settings / clips 中的一项吃掉
+  // 合并待发送 patch，避免旧的防抖队列把 settings / clips 中的一项吃掉
   _pendingPatch = Object.assign({}, _pendingPatch || {}, patch);
+  _lastAutoSaveChangeAt = Date.now();
   if (_saveState !== 'saving') setSaveUI('dirty');
-  clearTimeout(saveT);
-  saveT = setTimeout(() => flushSave(), 450);
+  clearTimeout(saveT); saveT = null;
+  if (_autoSavePrefs.mode === 'manual') return;
+  _scheduleAutoSaveFromLastChange();
 }
 async function saveNow() {
   if (_saveLoopPromise) await _saveLoopPromise.catch(() => {});
@@ -683,10 +796,16 @@ function moduleState(key) {
   if (m.pinned) m.open = true;
   return m;
 }
-function wireModule(root) {
+function _modelPanelIsFloating(state) {
+  if (!state) return false;
+  if (typeof state.floating === 'boolean') return state.floating;
+  return !!(state.float || state.floatBubble || state.open === false);
+}
+function wireModule(root, opts = {}) {
   const key = root?.dataset?.module;
   const head = root?.querySelector(':scope > .module-head');
   if (!key || !head) return;
+  const onFold = typeof opts.onFold === 'function' ? opts.onFold : null;
   if (!head.querySelector('.mod-drag-grip')) {
     const grip = el('<span class="mod-drag-grip" title="按住拖动模块；未固定时会磁吸到其他模块的上方/下方" aria-hidden="true">⋮⋮</span>');
     const fold = head.querySelector('.mod-fold');
@@ -695,16 +814,20 @@ function wireModule(root) {
   }
   const state = moduleState(key);
   const refresh = () => {
-    root.classList.toggle('module-collapsed', !state.open);
+    root.classList.toggle('module-collapsed', !onFold && !state.open);
     root.classList.toggle('module-pinned', !!state.pinned);
     const slot = root.closest('.project-module-slot');
     if (slot) slot.classList.toggle('slot-pinned', !!state.pinned);
     const fold = head.querySelector('.mod-fold');
     const pin = head.querySelector('.mod-pin');
-    head.setAttribute('aria-expanded', state.open ? 'true' : 'false');
+    head.setAttribute('aria-expanded', (onFold || state.open) ? 'true' : 'false');
     if (fold) {
       fold.textContent = state.open ? '▾' : '▸';
-      fold.title = state.pinned ? '已固定展开；先点图钉解锁' : (state.open ? '点击收缩模块' : '点击展开模块');
+      fold.title = state.pinned
+        ? '已固定展开；先点图钉解锁'
+        : onFold
+          ? (opts.foldTitle || '收起为圆形 M 悬浮按钮')
+          : (state.open ? '点击收缩模块' : '点击展开模块');
     }
     if (pin) {
       pin.classList.toggle('pinned', !!state.pinned);
@@ -718,6 +841,7 @@ function wireModule(root) {
       toast('此模块已固定展开。请先点击图钉解锁，再收缩模块。', 'warn', 3500);
       return;
     }
+    if (onFold) { onFold(); return; }
     state.open = !state.open;
     saveProject({ settings: st() });
     refresh();
@@ -766,6 +890,17 @@ function moduleLayoutState() {
     if (!Number.isFinite(v) || v <= 0.08 || v >= 20) delete m.widths[k];
     else m.widths[k] = v;
   }
+  if (!m.offsets || typeof m.offsets !== 'object') m.offsets = {};
+  for (const k of Object.keys(m.offsets)) {
+    const v = Number(m.offsets[k]);
+    if (!Number.isFinite(v) || v <= 0 || v > 0.85) {
+      delete m.offsets[k];
+    } else {
+      m.offsets[k] = v;
+      const w = Number(m.widths[k]);
+      if (!Number.isFinite(w) || w < 0.25 || w >= 0.995) delete m.offsets[k];
+    }
+  }
   if (m.sideRatio !== undefined && m.sideRatio !== null) {
     const v = Number(m.sideRatio);
     if (Number.isFinite(v) && v >= 0.12 && v <= 0.65) m.sideRatio = v;
@@ -781,17 +916,23 @@ function applyModuleBoardLayout(layout, left, mid, slots) {
     if (!slot) continue;
     slot.classList.add('project-module-slot');
     slot.dataset.boardKey = k;
-    if (!slot.querySelector(':scope > .mod-resize-handle')) {
-      slot.appendChild(el('<div class="mod-resize-handle" title="按住拖动右侧边界调整宽度（模块固定时锁定）"></div>'));
+    slot.querySelectorAll(':scope > .mod-resize-handle:not([data-resize])').forEach(h => h.remove());
+    for (const side of ['left', 'right']) {
+      if (!slot.querySelector(`:scope > .mod-resize-handle[data-resize="${side}"]`)) {
+        const tip = side === 'left'
+          ? '按住拖动左侧边界调整宽度（模块固定时锁定）'
+          : '按住拖动右侧边界调整宽度（模块固定时锁定）';
+        slot.appendChild(el(`<div class="mod-resize-handle" data-resize="${side}" title="${tip}"></div>`));
+      }
     }
   }
   const makeRow = (keys) => {
     const row = el('<div class="module-row"></div>');
     for (const k of keys) if (slots[k]) row.appendChild(slots[k]);
-    return row;
+    return row.children.length ? row : null;
   };
-  left.replaceChildren(...ml.left.map(makeRow));
-  mid.replaceChildren(...ml.main.map(makeRow));
+  left.replaceChildren(...ml.left.map(makeRow).filter(Boolean));
+  mid.replaceChildren(...ml.main.map(makeRow).filter(Boolean));
   const leftEmpty = !left.children.length;
   const mainEmpty = !mid.children.length;
   left.style.display = leftEmpty ? 'none' : '';
@@ -805,13 +946,22 @@ function applyModuleBoardLayout(layout, left, mid, slots) {
   for (const row of [...left.children, ...mid.children]) {
     const members = [...row.children];
     const n = members.length;
-    for (const slot of members) {
+    const inSidePane = row.parentElement === left && mid.children.length > 0;
+    members.forEach((slot, idx) => {
       const k = slot.dataset.boardKey;
       const w = Number(ml.widths[k]);
+      const leftHandle = slot.querySelector(':scope > .mod-resize-handle[data-resize="left"]');
+      const allowLeft = !(n === 1 && inSidePane) && !(n > 1 && idx === 0);
+      if (leftHandle) leftHandle.style.display = allowLeft ? '' : 'none';
       slot.style.width = '';
+      slot.style.marginLeft = '';
       if (n === 1) {
-        if (Number.isFinite(w) && w > 0.25 && w < 0.995) {
+        if (Number.isFinite(w) && w >= 0.25 && w < 0.995) {
+          const rawOff = !inSidePane ? Number(ml.offsets[k]) : 0;
+          const off = Number.isFinite(rawOff) ? Math.max(0, Math.min(0.85, rawOff)) : 0;
+          const useOff = Math.min(off, Math.max(0, 1 - w));
           slot.style.flex = `0 0 ${(w * 100).toFixed(2)}%`;
+          if (useOff > 0.001) slot.style.marginLeft = `${(useOff * 100).toFixed(2)}%`;
           slot.classList.add('module-width-custom');
         } else {
           slot.style.flex = '';
@@ -827,7 +977,7 @@ function applyModuleBoardLayout(layout, left, mid, slots) {
         }
       }
       slot.classList.toggle('slot-pinned', !!moduleState(k).pinned);
-    }
+    });
   }
 }
 
@@ -1004,9 +1154,11 @@ function wireModuleBoard(layout, left, mid, slots) {
   };
 
   function startModuleResize(e) {
+    const handle = e.target.closest('.mod-resize-handle');
     const slot = e.target.closest('.project-module-slot');
     const key = slot?.dataset.boardKey;
-    if (!slot) return;
+    if (!slot || !handle) return;
+    const side = handle.dataset.resize === 'left' ? 'left' : 'right';
     e.preventDefault(); e.stopPropagation();
     if (moduleState(key).pinned) {
       toast('此模块已固定展开并锁定位置/大小；先点击图钉取消固定。', 'warn', 3200);
@@ -1016,22 +1168,28 @@ function wireModuleBoard(layout, left, mid, slots) {
     if (!row) return;
     const peers = [...row.children];
     const n = peers.length;
+    const idx = peers.indexOf(slot);
     if (n > 1 && peers.some(p => moduleState(p.dataset.boardKey).pinned)) {
       toast('同一行有已固定模块，会锁定这一行的宽度；先取消它的图钉再调宽。', 'warn', 3600);
       return;
     }
     const pane = row.parentElement;
     const inSide = pane === left && n === 1 && mid.children.length > 0;
+    if (inSide && side === 'left') return;
+    if (n > 1 && side === 'left' && idx === 0) return;
     const startX = e.clientX;
     const startW = slot.getBoundingClientRect().width;
     const startSide = left.getBoundingClientRect().width;
     const rowW = row.getBoundingClientRect().width;
+    const rowLeft = row.getBoundingClientRect().left;
+    const startLeft = Math.max(0, slot.getBoundingClientRect().left - rowLeft);
     const gap = parseFloat(getComputedStyle(row).columnGap) || 14;
     const free = Math.max(1, rowW - gap * (n - 1));
     const baseWeights = n > 1 ? peers.map(p => p.getBoundingClientRect().width / free) : null;
+    const startWidths = n > 1 ? peers.map(p => p.getBoundingClientRect().width) : null;
     if (n > 1) peers.forEach((p, i) => { p.style.flex = `${Math.max(0.001, baseWeights[i]).toFixed(4)} 1 0%`; });
     const layoutW = layout.getBoundingClientRect().width;
-    let curW = startW, curSide = startSide;
+    let curW = startW, curLeft = startLeft, curSide = startSide;
     slot.classList.add('module-resizing');
     document.body.classList.add('module-board-resizing');
     const move = (ev) => {
@@ -1040,12 +1198,40 @@ function wireModuleBoard(layout, left, mid, slots) {
         curSide = Math.min(Math.max(300, layoutW * 0.58), Math.max(260, startSide + ev.clientX - startX));
         layout.style.setProperty('--side-w', `${curSide}px`);
       } else if (n === 1) {
-        curW = Math.min(rowW, Math.max(280, startW + ev.clientX - startX));
+        const dx = ev.clientX - startX;
+        const minW = Math.min(rowW, Math.max(280, rowW * 0.25));
+        if (side === 'left') {
+          const rightEdge = startLeft + startW;
+          curLeft = Math.min(Math.max(0, startLeft + dx), Math.max(0, rightEdge - minW));
+          curW = Math.max(minW, rightEdge - curLeft);
+        } else {
+          curLeft = startLeft;
+          curW = Math.min(Math.max(minW, startW + dx), Math.max(minW, rowW - startLeft));
+        }
         slot.style.flex = `0 0 ${(curW / rowW * 100).toFixed(2)}%`;
+        slot.style.marginLeft = curLeft > 0.5 ? `${(curLeft / rowW * 100).toFixed(3)}%` : '';
+      } else if (side === 'left') {
+        const dx = ev.clientX - startX;
+        const minModule = Math.min(160, startW);
+        const available = startWidths.slice(0, idx).reduce((sum, w) => sum + Math.max(0, w - 140), 0);
+        curW = Math.min(startW + available, Math.max(minModule, startW - dx));
+        const delta = curW - startW;
+        const widths = startWidths.slice();
+        widths[idx] = curW;
+        if (delta > 0) {
+          let need = delta;
+          for (let j = idx - 1; j >= 0 && need > 0; j--) {
+            const take = Math.min(need, Math.max(0, startWidths[j] - 140));
+            widths[j] = startWidths[j] - take;
+            need -= take;
+          }
+        } else if (delta < 0 && idx > 0) {
+          widths[idx - 1] = startWidths[idx - 1] - delta;
+        }
+        peers.forEach((p, j) => { p.style.flex = `${(Math.max(1, widths[j]) / free).toFixed(6)} 1 0%`; });
       } else {
         curW = Math.min(Math.max(200, free - (n - 1) * 140), Math.max(160, startW + ev.clientX - startX));
-        const i = peers.indexOf(slot);
-        const otherWeight = Math.max(0.001, 1 - baseWeights[i]);
+        const otherWeight = Math.max(0.001, 1 - baseWeights[idx]);
         const share = Math.min(0.94, Math.max(0.06, curW / free));
         slot.style.flex = `${(otherWeight * share / (1 - share)).toFixed(4)} 1 0%`;
       }
@@ -1063,14 +1249,32 @@ function wireModuleBoard(layout, left, mid, slots) {
       } else if (n > 1) {
         const shares = peers.map(p => p.getBoundingClientRect().width / free);
         const equal = 1 / n;
+        for (const p of peers) delete ml.offsets[p.dataset.boardKey];
         if (shares.every(v => Math.abs(v - equal) < 0.035)) {
           for (const p of peers) delete ml.widths[p.dataset.boardKey];
         } else {
           for (let i = 0; i < peers.length; i++) ml.widths[peers[i].dataset.boardKey] = Math.max(0.02, shares[i]);
         }
       } else {
-        const r = Math.max(0.25, Math.min(1, snapWidth(rowW ? curW / rowW : 1)));
-        if (r >= 0.995) delete ml.widths[key]; else ml.widths[key] = r;
+        const rect = slot.getBoundingClientRect();
+        let off = rowW > 0 ? (rect.left - rowLeft) / rowW : 0;
+        if (off < 0.004) off = 0;
+        off = Math.min(0.85, Math.max(0, off));
+        let r = Math.max(0.25, Math.min(1, snapWidth(rect.width / rowW)));
+        if (off === 0) {
+          if (r >= 0.995) {
+            delete ml.widths[key];
+            delete ml.offsets[key];
+          } else {
+            ml.widths[key] = r;
+            delete ml.offsets[key];
+          }
+        } else {
+          const maxW = Math.max(0.25, Math.min(0.99, 1 - off));
+          r = Math.min(maxW, Math.max(0.25, Math.round(rect.width / rowW * 100) / 100));
+          ml.widths[key] = r;
+          ml.offsets[key] = Math.min(0.85, Math.max(0, off));
+        }
       }
       applyModuleBoardLayout(layout, left, mid, slots);
       saveProject({ settings: st() });
@@ -1420,16 +1624,39 @@ async function renderGallery() {
   });
 }
 
+async function _confirmLeaveProjectPending() {
+  if (!(_pendingPatch || _saveState === 'dirty')) return true;
+  if (_autoSavePrefs.mode === 'manual') {
+    return confirm('当前项目有未保存的改动（手动保存模式），确定离开并放弃这些改动吗？');
+  }
+  await flushSave();
+  if (_saveState === 'error') {
+    return confirm('保存失败：仍有未保存的改动，确定离开并放弃吗？');
+  }
+  return true;
+}
+
 async function enterProject(id) {
   if (view === 'project' && pid && pid !== id) {
-    await flushSave();
-    if (_saveState === 'error' && !confirm('当前项目还有未保存成功的改动，仍要切换项目吗？')) return;
+    if (!(await _confirmLeaveProjectPending())) return;
   }
   pid = id;
   proj = await api.getProject(id);
   if (!proj.settings.refs) proj.settings.refs = { image: [], video: [], audio: [] };
   view = 'project';
   _clipsSig = '';   // 切换项目后强制重建片段列表
+  _tlPlayheadFrame = 0;
+  _tlSelectedClipId = '';
+  _tlSelectedClipIds = new Set();
+  _tlSelectionAllowEmpty = false;
+  _tlPxPerSec = 90;
+  _tlScrollLeft = 0;
+  _tlToolMode = 'select';
+  _tlToolCtx = null;
+  _tlSelectedExtra = null;
+  _tlHistory = { pid: id, undo: [], redo: [] };
+  _tlMeta.clear();
+  _tlMetaPending.clear();
   _mergedSig = '';
   _mergedTop = '';
   mergedSelected = '';
@@ -1456,12 +1683,11 @@ async function enterProject(id) {
 }
 
 async function backToGallery() {
-  if (_pendingPatch || _saveState === 'dirty') {
-    await flushSave();
-    if (_saveState === 'error' && !confirm('保存失败：仍有未保存的改动，确定离开并放弃吗？')) return;
-  }
+  if (!(await _confirmLeaveProjectPending())) return;
   view = 'gallery'; pid = null; proj = null;
   _pendingPatch = null;
+  _destroyModelFloat();
+  _stopTimelinePreview();
   document.getElementById('view-project').style.display = 'none';
   const g = document.getElementById('view-gallery');
   g.style.display = 'block';
@@ -1691,18 +1917,74 @@ function buildModelSourceSection(cfg, modelData) {
   return sec;
 }
 
+function buildAutoSaveSection() {
+  const p = _autoSavePrefs;
+  const sec = el(`<section class="ui-pref-extra-section ui-pref-autosave" id="ui-pref-autosave">
+    <div class="ui-pref-section ui-pref-major">自动保存</div>
+    <div class="ui-pref-box">
+      <div class="ui-pref-hint">自动保存设置立即生效，并保存在此浏览器中（当前浏览器内的所有项目共用）。延迟保存和手动保存模式不会在关闭页面时强制落盘，请在关闭前保存。</div>
+      <div class="ui-pref-sep"></div>
+      <label class="ui-pref-autosave-opt" for="ui-pref-autosave-each">
+        <input type="radio" id="ui-pref-autosave-each" name="ui-pref-autosave-mode" value="each"${p.mode === 'each' ? ' checked' : ''}>
+        <span><b>每次修改自动保存</b><span class="ui-pref-hint">改动后约半秒自动保存。</span></span>
+      </label>
+      <label class="ui-pref-autosave-opt" for="ui-pref-autosave-delaymode">
+        <input type="radio" id="ui-pref-autosave-delaymode" name="ui-pref-autosave-mode" value="delay"${p.mode === 'delay' ? ' checked' : ''}>
+        <span><b>项目有改动后，等待指定时间自动保存</b><span class="ui-pref-hint">等待 <input id="ui-pref-autosave-delay" type="number" min="0.01" max="1440" step="0.1" value="${escHtml(_autoSaveMinutesLabel())}"${p.mode === 'delay' ? '' : ' disabled'}> 分钟；期间再次修改会重新计时。</span></span>
+      </label>
+      <label class="ui-pref-autosave-opt" for="ui-pref-autosave-manual">
+        <input type="radio" id="ui-pref-autosave-manual" name="ui-pref-autosave-mode" value="manual"${p.mode === 'manual' ? ' checked' : ''}>
+        <span><b>不自动保存（手动保存）</b><span class="ui-pref-hint">编辑改动显示“有改动 · 需手动保存”，只有点击「保存当前设置」或按 Ctrl+S 才会保存。</span></span>
+      </label>
+      <div class="ui-pref-hint" id="ui-pref-autosave-status"></div>
+    </div>
+  </section>`);
+  const delayInput = sec.querySelector('#ui-pref-autosave-delay');
+  const status = sec.querySelector('#ui-pref-autosave-status');
+  const refresh = () => {
+    delayInput.disabled = _autoSavePrefs.mode !== 'delay';
+    const modeText = _autoSavePrefs.mode === 'each'
+      ? '每次修改后约 0.5 秒自动保存'
+      : _autoSavePrefs.mode === 'delay'
+        ? `改动后等待 ${_autoSaveMinutesLabel()} 分钟自动保存`
+        : '不自动保存，需手动点击「保存当前设置」';
+    status.textContent = `当前：${modeText}`;
+  };
+  sec.querySelectorAll('input[name="ui-pref-autosave-mode"]').forEach(r => {
+    r.addEventListener('change', () => {
+      if (!r.checked) return;
+      const patch = { mode: r.value };
+      if (r.value === 'delay') patch.delayMinutes = delayInput.value;
+      _writeAutoSavePrefs(patch);
+      delayInput.value = _autoSaveMinutesLabel();
+      refresh();
+    });
+  });
+  delayInput.addEventListener('change', () => {
+    _writeAutoSavePrefs({ delayMinutes: delayInput.value });
+    delayInput.value = _autoSaveMinutesLabel();
+    refresh();
+  });
+  refresh();
+  return sec;
+}
+
 async function renderProjectPrefsExtra(host) {
-  host.innerHTML = '<div class="ui-pref-hint">正在读取模型来源与引擎设置…</div>';
+  host.innerHTML = '';
+  host.appendChild(buildAutoSaveSection());
+  const loading = el('<div class="ui-pref-hint">正在读取模型来源与引擎设置…</div>');
+  host.appendChild(loading);
   let cfg, modelData;
   try {
     [cfg, modelData] = await Promise.all([api.getConfig(), api.getModels()]);
   } catch (e) {
-    host.innerHTML = `<div class="ui-pref-error">读取设置失败：${escHtml(e.message)}</div>`;
+    loading.className = 'ui-pref-error';
+    loading.textContent = `读取引擎/模型设置失败：${e.message}`;
     return;
   }
   engineDefaults = cfg.defaults || {};
   if (!host.isConnected) return;
-  host.innerHTML = '';
+  loading.remove();
   host.appendChild(buildModelSourceSection(cfg, modelData));
   try {
     const eng = await engineSettingsPanel(cfg, modelData);
@@ -1712,7 +1994,274 @@ async function renderProjectPrefsExtra(host) {
   }
 }
 
+function _destroyModelFloat() {
+  if (!_modelFloat) return;
+  try { _modelFloat.cleanup?.(); } catch { /* */ }
+  _modelFloat = null;
+}
+
+function mountFloatingModel(mcard, onDock = null) {
+  _destroyModelFloat();
+  const state = moduleState('model');
+  state.floating = true;
+  if (state.open === undefined) state.open = true;
+  if (state.pinned) state.open = true;
+  const head = mcard.querySelector(':scope > .module-head');
+  const fold = head?.querySelector('.mod-fold');
+  const pin = head?.querySelector('.mod-pin');
+  if (head) {
+    const body = el('<div class="model-float-body"></div>');
+    for (const child of [...mcard.children]) if (child !== head) body.appendChild(child);
+    mcard.appendChild(body);
+    if (!head.querySelector('.model-float-grip')) {
+      const grip = el('<span class="model-float-grip" title="按住拖拽模型设置面板" aria-hidden="true">⋮⋮</span>');
+      if (fold) fold.insertAdjacentElement('afterend', grip);
+      else head.insertBefore(grip, head.firstChild);
+    }
+  }
+  mcard.classList.add('model-float');
+  mcard.classList.remove('project-module-slot');
+  for (const dir of ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']) {
+    mcard.appendChild(el(`<span class="model-float-resize ${dir}" data-resize="${dir}" aria-hidden="true"></span>`));
+  }
+  const bubble = el('<button type="button" class="model-float-bubble" title="点击展开模型与采样设置" aria-label="展开模型与采样设置">M</button>');
+  if (onDock && head) {
+    const dockBtn = el('<button type="button" class="mod-dock" title="停靠回左栏" aria-label="停靠回左栏">⇤</button>');
+    if (pin) head.insertBefore(dockBtn, pin);
+    else head.appendChild(dockBtn);
+    dockBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state.pinned) {
+        toast('已固定悬浮位置和尺寸。请先点击图钉取消固定，再停靠回左栏。', 'warn', 3600);
+        return;
+      }
+      onDock();
+    });
+  }
+  document.body.append(mcard, bubble);
+
+  const MIN_W = 360, MIN_H = 300, EDGE = 8, BUBBLE = 54, SNAP = 18;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const viewport = () => ({ w: Math.max(320, window.innerWidth), h: Math.max(240, window.innerHeight) });
+  function ensureGeom() {
+    const vp = viewport();
+    const maxW = Math.max(280, vp.w - 16);
+    const maxH = Math.max(240, vp.h - 16);
+    const minW = Math.min(MIN_W, maxW);
+    const minH = Math.min(MIN_H, maxH);
+    const f = state.float && typeof state.float === 'object' ? state.float : {};
+    let w = Number(f.w), h = Number(f.h), x = Number(f.x), y = Number(f.y);
+    if (!Number.isFinite(w)) w = Math.min(460, Math.max(360, vp.w - 48));
+    if (!Number.isFinite(h)) h = Math.min(680, Math.max(420, vp.h - 176));
+    w = clamp(w, minW, maxW);
+    h = clamp(h, minH, maxH);
+    if (!Number.isFinite(x)) x = 24;
+    // Keep the project navigation/top bar uncovered on first open.
+    if (!Number.isFinite(y)) y = 152;
+    x = clamp(x, EDGE, Math.max(EDGE, vp.w - w - EDGE));
+    y = clamp(y, EDGE, Math.max(EDGE, vp.h - h - EDGE));
+    state.float = { x, y, w, h };
+    return state.float;
+  }
+  function ensureBubble() {
+    const vp = viewport();
+    const b = state.floatBubble && typeof state.floatBubble === 'object' ? state.floatBubble : {};
+    let x = Number(b.x), y = Number(b.y);
+    if (!Number.isFinite(x)) x = Number.isFinite(Number(state.float?.x)) ? Number(state.float.x) : 24;
+    if (!Number.isFinite(y)) y = Number.isFinite(Number(state.float?.y)) ? Number(state.float.y) : 76;
+    state.floatBubble = {
+      x: clamp(x, EDGE, Math.max(EDGE, vp.w - BUBBLE - EDGE)),
+      y: clamp(y, EDGE, Math.max(EDGE, vp.h - BUBBLE - EDGE)),
+    };
+    return state.floatBubble;
+  }
+  function applyPanel() {
+    const f = ensureGeom();
+    const collapsed = state.open === false;
+    mcard.style.left = `${f.x}px`;
+    mcard.style.top = `${f.y}px`;
+    mcard.style.width = `${f.w}px`;
+    mcard.style.height = `${f.h}px`;
+    mcard.style.display = collapsed ? 'none' : 'flex';
+    mcard.classList.toggle('model-float-pinned', !!state.pinned);
+    if (collapsed) {
+      const b = ensureBubble();
+      bubble.style.display = 'flex';
+      bubble.style.left = `${b.x}px`;
+      bubble.style.top = `${b.y}px`;
+    } else {
+      bubble.style.display = 'none';
+    }
+    if (fold) {
+      head.setAttribute('aria-expanded', !collapsed ? 'true' : 'false');
+      fold.title = state.pinned ? '已固定展开；先点图钉解锁' : '收起为圆形 M 悬浮按钮';
+    }
+    if (pin) {
+      pin.classList.toggle('pinned', !!state.pinned);
+      pin.textContent = state.pinned ? '📌' : '📍';
+      pin.title = state.pinned ? '已固定位置/尺寸并保持展开：点击取消固定后可拖拽、缩放或收成 M' : '固定位置/尺寸并保持展开';
+      pin.setAttribute('aria-pressed', state.pinned ? 'true' : 'false');
+    }
+    const dockBtn = head?.querySelector('.mod-dock');
+    if (dockBtn) {
+      dockBtn.title = state.pinned ? '请先取消图钉固定，再停靠回左栏' : '停靠回左栏';
+    }
+  }
+  function saveFloatState() { saveProject({ settings: st() }); }
+  function collapse() {
+    if (state.pinned) { toast('已固定展开。请先点击图钉取消固定，再收缩为 M 悬浮按钮。', 'warn', 3600); return; }
+    const f = ensureGeom();
+    state.open = false;
+    state.floatBubble = { x: f.x, y: f.y };
+    saveFloatState();
+    applyPanel();
+  }
+  function expand() {
+    const b = ensureBubble();
+    const f = ensureGeom();
+    state.open = true;
+    state.float = { ...f, x: b.x, y: b.y };
+    saveFloatState();
+    applyPanel();
+  }
+  fold?.addEventListener('click', (e) => { e.stopPropagation(); collapse(); });
+  pin?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    state.pinned = !state.pinned;
+    if (state.pinned) state.open = true;
+    saveFloatState();
+    applyPanel();
+    toast(state.pinned ? '已固定模型设置面板的位置/尺寸并保持展开；取消图钉后可拖拽或收成 M' : '已取消固定：现在可以拖拽、调整宽高或收成 M', 'ok', 3600);
+  });
+  head?.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('button, input, select, textarea, a, label')) return;
+    if (state.pinned) { toast('模型设置已固定。先点图钉取消固定，才能拖动。', 'warn', 3200); return; }
+    e.preventDefault();
+    const start = { x: e.clientX, y: e.clientY };
+    const g = { ...ensureGeom() };
+    const move = (ev) => {
+      ev.preventDefault();
+      const vp = viewport();
+      const f = state.float;
+      const maxX = Math.max(EDGE, vp.w - f.w - EDGE);
+      const maxY = Math.max(EDGE, vp.h - f.h - EDGE);
+      const rawX = g.x + ev.clientX - start.x;
+      const rawY = g.y + ev.clientY - start.y;
+      let nextX = clamp(rawX, EDGE, maxX);
+      let nextY = clamp(rawY, EDGE, maxY);
+      if (Math.abs(rawX - EDGE) <= SNAP) nextX = EDGE;
+      else if (Math.abs(rawX - maxX) <= SNAP) nextX = maxX;
+      if (Math.abs(rawY - EDGE) <= SNAP) nextY = EDGE;
+      else if (Math.abs(rawY - maxY) <= SNAP) nextY = maxY;
+      state.float = {
+        ...f,
+        x: nextX,
+        y: nextY,
+      };
+      applyPanel();
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      document.body.classList.remove('model-float-dragging');
+      saveFloatState();
+    };
+    document.body.classList.add('model-float-dragging');
+    window.addEventListener('pointermove', move, { passive: false });
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  });
+  mcard.querySelectorAll('.model-float-resize').forEach(handle => {
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault(); e.stopPropagation();
+      if (state.pinned) { toast('模型设置已固定。先点图钉取消固定，才能调整大小。', 'warn', 3200); return; }
+      const dir = handle.dataset.resize || '';
+      const start = { x: e.clientX, y: e.clientY };
+      const g = { ...ensureGeom() };
+      const move = (ev) => {
+        ev.preventDefault();
+        const vp = viewport();
+        const maxW = Math.max(280, vp.w - 16);
+        const maxH = Math.max(240, vp.h - 16);
+        const minW = Math.min(MIN_W, maxW);
+        const minH = Math.min(MIN_H, maxH);
+        let x = g.x, y = g.y, w = g.w, h = g.h;
+        const dx = ev.clientX - start.x, dy = ev.clientY - start.y;
+        if (dir.includes('e')) w = clamp(g.w + dx, minW, maxW);
+        if (dir.includes('w')) { w = clamp(g.w - dx, minW, maxW); x = g.x + g.w - w; }
+        if (dir.includes('s')) h = clamp(g.h + dy, minH, maxH);
+        if (dir.includes('n')) { h = clamp(g.h - dy, minH, maxH); y = g.y + g.h - h; }
+        x = clamp(x, EDGE, Math.max(EDGE, vp.w - w - EDGE));
+        y = clamp(y, EDGE, Math.max(EDGE, vp.h - h - EDGE));
+        state.float = { x, y, w, h };
+        applyPanel();
+      };
+      const up = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        saveFloatState();
+      };
+      window.addEventListener('pointermove', move, { passive: false });
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+    });
+  });
+  bubble.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const start = { x: e.clientX, y: e.clientY };
+    const b = { ...ensureBubble() };
+    let moved = false;
+    const move = (ev) => {
+      if (!moved && Math.hypot(ev.clientX - start.x, ev.clientY - start.y) < 4) return;
+      moved = true;
+      ev.preventDefault();
+      const vp = viewport();
+      state.floatBubble = {
+        x: clamp(b.x + ev.clientX - start.x, EDGE, Math.max(EDGE, vp.w - BUBBLE - EDGE)),
+        y: clamp(b.y + ev.clientY - start.y, EDGE, Math.max(EDGE, vp.h - BUBBLE - EDGE)),
+      };
+      applyPanel();
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      document.body.classList.remove('model-float-dragging');
+      if (moved) saveFloatState();
+      else expand();
+      bubbleSuppressClick = true;
+      setTimeout(() => { bubbleSuppressClick = false; }, 0);
+    };
+    document.body.classList.add('model-float-dragging');
+    window.addEventListener('pointermove', move, { passive: false });
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  });
+  let bubbleSuppressClick = false;
+  bubble.addEventListener('click', () => {
+    if (bubbleSuppressClick) return;
+    expand();
+  });
+  const onResize = () => { if (mcard.isConnected) applyPanel(); };
+  window.addEventListener('resize', onResize);
+  applyPanel();
+  _modelFloat = {
+    cleanup() {
+      window.removeEventListener('resize', onResize);
+      document.body.classList.remove('model-float-dragging');
+      mcard.remove();
+      bubble.remove();
+    },
+  };
+}
+
 async function renderProject(box) {
+  _destroyModelFloat();
   box.innerHTML = '';
   try { engineDefaults = ((await api.getConfig()) || {}).defaults || {}; } catch { /* keep last known defaults */ }
   const s = st();
@@ -1738,7 +2287,7 @@ async function renderProject(box) {
     <button class="btn small ghost" id="p-tela-from" title="从带 Tela metadata 的 CLI 视频再创作（--from）；可覆盖提示词、Seed、尺寸与帧数">📜 元数据再创作</button>
     <button class="btn small ghost" id="p-batch-guides" title="Tela 官方 --guides：同一提示词/参数分别渲染多个 guide 视频，每个 guide 生成一条输出">📚 批量 Guide</button>
     <div class="save-cluster">
-      <button class="btn small ghost" id="p-reset-layout" title="一键恢复默认：模型设置为左栏，视频生成组、剪辑台、合并成片依次在右栏；清除自定义宽度并解除固定锁定">↺ 一键还原布局</button>
+      <button class="btn small ghost" id="p-reset-layout" title="一键恢复默认：模型设置停靠左栏并展开，视频生成组、剪辑台、合并成片依次在右栏；展开全部模块，清除自定义宽度并解除固定锁定">↺ 一键还原布局</button>
       <span class="save-state saved" data-save-state><span class="save-label">已保存</span></span>
       <button class="btn save-btn" id="p-save">💾 保存当前设置</button>
     </div>
@@ -1752,11 +2301,20 @@ async function renderProject(box) {
     head.querySelector('#p-reset-layout').onclick = async () => {
       const s = st();
       s.module_layout = null;
-      for (const k of _MODULE_KEYS) moduleState(k).pinned = false;
+      for (const k of _MODULE_KEYS) {
+        const ui = moduleState(k);
+        ui.pinned = false;
+        ui.open = true;
+      }
+      const modelUi = moduleState('model');
+      modelUi.floating = false;
+      delete modelUi.float;
+      delete modelUi.floatBubble;
+      delete s.tl_preview_size;
       saveProject({ settings: s });
       await flushSave();
       await renderProject(box);
-      toast('已一键还原默认布局：模块回到默认位置，自定义宽度已清除，固定锁定已解除', 'ok', 3600);
+      toast('已一键还原默认布局：模型设置停靠左栏并展开，其余模块恢复默认位置与展开状态，自定义宽度已清除，固定锁定已解除', 'ok', 4200);
     };
   shell.appendChild(head);
   setSaveUI('saved');
@@ -2213,22 +2771,63 @@ async function renderProject(box) {
     } catch (e) { toast(`重启: ${e.message}`, 'warn', 6000); }
   };
   mcard.appendChild(applyM);
-  wireModule(mcard);
-  // 布局槽位：默认保持左栏模型设置 + 右栏生成/剪辑/合并；
-  // 未固定的模块可拖到任意位置磁吸重排，也可拖右边界调宽。
+  // 新项目和「一键还原布局」默认把模型设置停靠在左栏并展开；
+  // 折叠模型设置会收成 M 悬浮球，浮窗也能再停靠回左栏。
+  const modelUi = moduleState('model');
+  const modelFloating = _modelPanelIsFloating(modelUi);
+  if (!modelFloating) modelUi.open = true;
   const left = el('<div class="col project-side" style="gap:14px"></div>');
   const mid = el('<div class="col project-main"></div>');
   const genCard = genGroupsCard();
   const ccard = el(`<div class="card col clips-card"><div id="pj-clips" class="col"></div></div>`);
   const mergedHolder = el('<div id="pj-merged" class="col"></div>');
-  const slots = { model: mcard, gen: genCard, clips: ccard, merged: mergedHolder };
+  const slots = { gen: genCard, clips: ccard, merged: mergedHolder };
+  if (!modelFloating) slots.model = mcard;
   for (const k of _MODULE_KEYS) {
+    if (!slots[k]) continue;
     slots[k].classList.add('project-module-slot');
     slots[k].dataset.boardKey = k;
   }
   layout.appendChild(left);
   layout.appendChild(mid);
   shell.appendChild(layout);
+  if (modelFloating) {
+    mountFloatingModel(mcard, async () => {
+      const ui = moduleState('model');
+      ui.floating = false;
+      ui.open = true;
+      delete ui.float;
+      delete ui.floatBubble;
+      const ml = moduleLayoutState();
+      const leftRest = ml.left.map(row => row.filter(k => k !== 'model')).filter(row => row.length);
+      const mainRest = ml.main.map(row => row.filter(k => k !== 'model')).filter(row => row.length);
+      ml.left = [['model'], ...leftRest];
+      ml.main = mainRest;
+      saveProject({ settings: st() });
+      await flushSave();
+      await renderProject(box);
+    });
+  } else {
+    wireModule(mcard, {
+      onFold: async () => {
+        const ui = moduleState('model');
+        const rect = mcard.getBoundingClientRect();
+        const vpW = Math.max(320, window.innerWidth);
+        const vpH = Math.max(240, window.innerHeight);
+        const w = Math.max(360, Math.min(Math.round(rect.width), Math.max(280, vpW - 16)));
+        const h = Math.max(420, Math.min(Math.round(rect.height), Math.max(240, vpH - 16)));
+        const x = Math.max(8, Math.min(Math.round(rect.left), Math.max(8, vpW - w - 8)));
+        const y = Math.max(8, Math.min(Math.round(rect.top), Math.max(8, vpH - h - 8)));
+        ui.floating = true;
+        ui.open = false;
+        ui.float = { x, y, w, h };
+        ui.floatBubble = { x, y };
+        saveProject({ settings: st() });
+        await flushSave();
+        await renderProject(box);
+      },
+    });
+  }
   applyModuleBoardLayout(layout, left, mid, slots);
   wireModuleBoard(layout, left, mid, slots);
   renderGroups();
@@ -2250,7 +2849,7 @@ function genGroupsCard() {
     <button class="btn small ghost" id="gp-collapse-all" title="一键收起全部生成组；已固定展开的组会保持展开">全部收起</button>
     <button class="btn small ghost" id="gp-add">＋ 添加生成组</button>
     <button class="mod-pin" type="button">📍</button></div>
-    <div class="muted">每组是一套独立的提示词/参考/参数，各自提交队列；组可折叠、可删除（至少保留一组）。点击组头展开/收起，或用「全部展开 / 全部收起」批量操作；已固定展开的组不会被批量收起。有第 2 组后，组1的图片/视频/音频参考、画面比例、分辨率、时长、Seed 和 Tela 官方高级功能旁会出现「同步」；第 2 组起的「无缝衔接」旁也有「同步」（只同步本组的开关到后续组）。总共 3 个及以上生成组时会先弹出目标组选择框（含全选 / 全部不选），只列出并同步所选组，不会复制提示词。「⚡ 一键生成」把所有已填好的组按顺序排入一个链式任务，无缝组等上一组完成自动接力（可关页面）。</div>
+    <div class="muted">每组是一套独立的提示词/参考/参数，各自提交队列；组可折叠、可删除（至少保留一组）。点击组头展开/收起，或用「全部展开 / 全部收起」批量操作；已固定展开的组不会被批量收起。有第 2 组后，组1的图片/视频/音频参考、画面比例、分辨率、时长、Seed 和 Tela 官方高级功能旁会出现「同步」；总组数达到 3 个后，第 2 组起的各组也都有这些「同步」按钮，且「无缝衔接」旁也有「同步」（只同步本组的开关）。总共 3 个及以上生成组时会先弹出目标组选择框（含全选 / 全部不选），只同步所选的其它组，不会复制提示词；组1作为特殊起点不会被后面各组选为目标，以保留其视频续写等设置，后面各组之间可以互相同步（包括更早或更晚的组）。「⚡ 一键生成」把所有已填好的组按顺序排入一个链式任务，无缝组等上一组完成自动接力（可关页面）。</div>
     <div class="muted">「🎬 原生多镜头」把已填好的组作为一个 Tela --shots 任务一次渲染成一个视频：支持提示词、帧数、Seed、参考图/视频/音频（含 :mp/:prompt/:w）、首帧/尾帧、keyframe-until、RefMod 和各组音频模式；要求所有镜头分辨率一致。不支持无缝接力（39 帧锁）、pins、ControlNet、窗口化、局部重绘/FaceFix、Remake、Latent/TaoMate、Guidance/SLG/Dial、Extend、Dub、外部音轨、prefix-noise-aug（含这些的组会被跳过）。</div>
     <div id="pj-groups" class="col" style="gap:10px;margin-top:10px"></div></div>`);
   card.querySelector('#gp-all').onclick = () => generateAll();
@@ -2341,9 +2940,9 @@ function renderGroups(anchorGid = null) {
 }
 
 function groupCard(g, idx) {
-  const groupCount = s_gen_count();
-  const canSync = idx === 0 && groupCount > 1;
-  const canSyncSeamless = idx > 0 && idx < groupCount - 1;
+  const syncCandidates = groupSyncTargetCandidates(st().gen_groups || [], g);
+  const canSync = syncCandidates.length > 0;
+  const canSyncSeamless = idx > 0 && canSync;
   const hasSyncButtons = canSync || canSyncSeamless;
   if (normalizeGroupDimension(g)) saveProject({ settings: st() });
   // Old seamless groups stored the pre-trim target (17k+5). Normalize once to
@@ -2430,16 +3029,16 @@ function groupCard(g, idx) {
   const initialSeedMode = seedModeOf(g);
   const initialSeedMeta = SEED_MODE_META[initialSeedMode];
   const grid = el(`<div class="g-quicksettings"><div class="grid2" style="margin-top:8px">
-    <div><div class="g-field-head"><label>画面比例</label>${canSync ? groupSyncButtonHtml('ratio', '把组1的画面比例同步到后续组') : ''}</div><select data-f="ratio">${Object.keys(RATIOS).map(k => `<option ${g.ratio === k ? 'selected' : ''}>${k}</option>`).join('')}</select></div>
-    <div><div class="g-field-head"><label>分辨率（H3 常用）</label>${canSync ? groupSyncButtonHtml('size', '把组1的分辨率 / MP 设定同步到后续组') : ''}</div><select data-f="size">${sizeOptions}</select></div>
+    <div><div class="g-field-head"><label>画面比例</label>${canSync ? groupSyncButtonHtml('ratio', '把本组的画面比例同步到所选其它组') : ''}</div><select data-f="ratio">${Object.keys(RATIOS).map(k => `<option ${g.ratio === k ? 'selected' : ''}>${k}</option>`).join('')}</select></div>
+    <div><div class="g-field-head"><label>分辨率（H3 常用）</label>${canSync ? groupSyncButtonHtml('size', '把本组的分辨率 / MP 设定同步到所选其它组') : ''}</div><select data-f="size">${sizeOptions}</select></div>
   </div>
   <div class="g-mpwrap" style="margin-top:8px;display:${g.auto_size ? 'block' : 'none'}">
     <label>MP 档位（按上面画面比例换算成实际像素）</label><select data-f="mp">${MP_LADDER.map(m => `<option value="${m}" ${Number(g.mp) === m ? 'selected' : ''}>${m} MP</option>`).join('')}</select>
   </div>
   <div class="grid2" style="margin-top:8px">
-    <div><div class="g-field-head"><label>有效成片时长（秒，建议 ≤15）</label>${canSync ? groupSyncButtonHtml('frames', '把组1的有效成片时长同步到后续组（无缝组按可用帧档位对齐）') : ''}</div><input type="number" data-f="sec" step="0.1" min="0.5" value="${((g.frames || 73) / 24).toFixed(2)}">
+    <div><div class="g-field-head"><label>有效成片时长（秒，建议 ≤15）</label>${canSync ? groupSyncButtonHtml('frames', '把本组的有效成片时长同步到所选其它组（无缝组按可用帧档位对齐）') : ''}</div><input type="number" data-f="sec" step="0.1" min="0.5" value="${((g.frames || 73) / 24).toFixed(2)}">
       <div class="muted g-sec-hint"></div></div>
-    <div class="seed-field"><div class="g-field-head"><label>Seed（随机种子）</label>${canSync ? groupSyncButtonHtml('seed', '把组1的 Seed 数值与随机方式同步到后续组') : ''}</div>
+    <div class="seed-field"><div class="g-field-head"><label>Seed（随机种子）</label>${canSync ? groupSyncButtonHtml('seed', '把本组的 Seed 数值与随机方式同步到所选其它组') : ''}</div>
       <div class="seed-row">
         <input type="number" data-f="seed" step="1" value="${g.seed ?? -1}">
         <div class="seed-mode-wrap">
@@ -2631,7 +3230,7 @@ function groupCard(g, idx) {
       <div class="relay-head" style="display:flex;align-items:flex-start;gap:8px;flex-wrap:wrap">
         <label class="relay-toggle grow"><input type="checkbox" ${g.seamless ? 'checked' : ''}>
           <span>🔗 无缝衔接 — 取接力源末尾39帧（画面+音轨）生成独立锚片并音视频同锁接力；生成结果开头自带39帧重叠，稍后可在「剪辑台」逐段选择裁前/裁后</span></label>
-        ${canSyncSeamless ? groupSyncButtonHtml('seamless', '把本组的无缝衔接开关（开/关）同步到后续组；不复制自定义接力视频') : ''}
+        ${canSyncSeamless ? groupSyncButtonHtml('seamless', '把本组的无缝衔接开关（开/关）同步到所选其它组；不复制自定义接力视频') : ''}
       </div>
       <div class="relay-tools row" style="display:${g.seamless ? 'flex' : 'none'}">
         <button class="btn small ghost relay-up" type="button" title="优先使用此视频的末尾39帧（画面+音轨），而不是上一组最近视频">📎 上传接力视频</button>
@@ -3136,13 +3735,12 @@ function advAudioValue(g) {
 
 function groupAdvancedSection(g, idx) {
   const s = st();
-  const advSyncTargets = (s.gen_groups || []).length - 1;
-  const canSyncAdvanced = idx === 0 && advSyncTargets > 0;
+  const canSyncAdvanced = groupSyncTargetCandidates(s.gen_groups || [], g).length > 0;
   advEnsureState(g);
   let refreshAdv = () => {};
   const cardSyncers = [];
   const details = el(`<details class="adv-details"${g.adv_open ? ' open' : ''}>
-<summary><span class="adv-summary-title">🧪 Tela 官方高级功能</span><span class="adv-count-badge">未启用</span>${canSyncAdvanced ? groupSyncButtonHtml('advanced', '把组1的全部 Tela 官方高级功能（启用状态和保留参数，不含中间帧锚定）同步到后续组') : ''}<span class="muted adv-summary-open">点击展开 / 收起</span></summary>
+<summary><span class="adv-summary-title">🧪 Tela 官方高级功能</span><span class="adv-count-badge">未启用</span>${canSyncAdvanced ? groupSyncButtonHtml('advanced', '把本组的全部 Tela 官方高级功能（启用状态和保留参数，不含中间帧锚定）同步到所选其它组') : ''}<span class="muted adv-summary-open">点击展开 / 收起</span></summary>
     <div class="adv-apply-bar">
       <div class="adv-summary-line"><b>已启用摘要</b><div class="adv-summary" aria-live="polite"></div></div>
       <div class="adv-apply-row">
@@ -3815,8 +4413,11 @@ function groupAdvancedSection(g, idx) {
 
 function s_gen_count() { return (st().gen_groups || []).length; }
 
-// Group 1 is the template for these targeted copy actions. Only the exact
+// Any group can be a source for these targeted copy actions. Only the exact
 // section requested by the clicked button is copied; prompts are never changed.
+// Group 1 is kept out of the target list for groups 2+ so its special video
+// continuation setup cannot be overwritten; groups 2+ can sync with each other,
+// including earlier and later groups (the last group is no longer a dead end).
 function groupSyncButtonHtml(key, title) {
   return `<button type="button" class="grp-sync-btn" data-group-sync="${escHtml(key)}" title="${escHtml(title)}">同步</button>`;
 }
@@ -3827,50 +4428,59 @@ function cloneGroupSyncValue(value) {
 const GROUP_SYNC_INFO = {
   'ref-image': {
     title: '同步图片参考',
-    description: '把组1的图片参考（含每张图的 mp、:prompt、:w 等单独设置）同步到所选组。所选组已有的图片参考会被替换，提示词不会改变。',
+    description: '把本组的图片参考（含每张图的 mp、:prompt、:w 等单独设置）同步到所选其它组。所选组已有的图片参考会被替换，提示词不会改变。',
   },
   'ref-video': {
     title: '同步视频参考',
-    description: '把组1的视频参考（含裁剪、帧率、分辨率上限、音轨开关、:prompt、:w 和预处理文件）同步到所选组。所选组已有的视频参考会被替换，提示词不会改变。',
+    description: '把本组的视频参考（含裁剪、帧率、分辨率上限、音轨开关、:prompt、:w 和预处理文件）同步到所选其它组。所选组已有的视频参考会被替换，提示词不会改变。',
   },
   'ref-audio': {
     title: '同步音频参考',
-    description: '把组1的音频参考（含裁剪和预处理文件）及「音频驱动（口播）」开关同步到所选组。所选组已有的音频参考会被替换，提示词不会改变。',
+    description: '把本组的音频参考（含裁剪和预处理文件）及「音频驱动（口播）」开关同步到所选其它组。所选组已有的音频参考会被替换，提示词不会改变。',
   },
   ratio: {
     title: '同步画面比例',
-    description: '把组1的画面比例同步到所选组；自动分辨率组按各自的 MP 档位重新计算，固定分辨率组匹配最接近的常用分辨率。',
+    description: '把本组的画面比例同步到所选其它组；自动分辨率组按各自的 MP 档位重新计算，固定分辨率组匹配最接近的常用分辨率。',
   },
   size: {
     title: '同步分辨率',
-    description: '把组1的分辨率、MP 档位和自动/固定模式同步到所选组；应用会自动对齐比例标签。',
+    description: '把本组的分辨率、MP 档位和自动/固定模式同步到所选其它组；应用会自动对齐比例标签。',
   },
   frames: {
     title: '同步有效成片时长',
-    description: '把组1的有效成片时长同步到所选组；无缝衔接组会自动对齐到可用的帧档位。',
+    description: '把本组的有效成片时长同步到所选其它组；无缝衔接组会自动对齐到可用的帧档位。',
   },
   seed: {
     title: '同步 Seed',
-    description: '把组1的 Seed 数值和随机方式（每次随机 / 新固定随机 / 使用上次种子）同步到所选组。',
+    description: '把本组的 Seed 数值和随机方式（每次随机 / 新固定随机 / 使用上次种子）同步到所选其它组。',
   },
   advanced: {
     title: '同步 Tela 官方高级功能',
-    description: '把组1的全部 Tela 官方高级功能（启用状态和保留参数）同步到所选组。会覆盖所选组已有的高级配置；提示词、基础参考素材、比例 / 分辨率 / 时长 / Seed 和中间帧锚定不会改变。',
+    description: '把本组的全部 Tela 官方高级功能（启用状态和保留参数）同步到所选其它组。会覆盖所选组已有的高级配置；提示词、基础参考素材、比例 / 分辨率 / 时长 / Seed 和中间帧锚定不会改变。',
   },
   seamless: {
     title: '同步无缝衔接',
-    description: '把本组的「无缝衔接」开关状态同步到所选后续组；不复制自定义接力视频。仅列出本组之后的组，不会出现组1、本组或更早的组。启用或关闭时，各组有效帧数会按当前衔接模式自动对齐。',
+    description: '把本组的「无缝衔接」开关状态同步到所选其它组；不复制自定义接力视频。可选目标为除组1和本组外的其它生成组（可包含更早或更晚的组）；组1仍使用视频续写等高级功能。启用或关闭时，各组有效帧数会按当前衔接模式自动对齐。',
   },
 };
+function groupSyncTargetCandidates(groups, source) {
+  const list = Array.isArray(groups) ? groups : [];
+  const sourceIndex = list.indexOf(source);
+  if (sourceIndex < 0) return [];
+  if (sourceIndex === 0) return list.slice(1);
+  // Preserve group 1 as the special Extend/video-continuation starting point:
+  // groups 2+ sync with each other (earlier and later), never into group 1.
+  return list.filter((t, i) => i > 0 && t !== source);
+}
 function _groupSyncContext(source, onlyTargets = null) {
   const s = st();
   const groups = s.gen_groups || [];
   const sourceIndex = groups.indexOf(source);
-  if (sourceIndex < 0 || sourceIndex >= groups.length - 1) return null;
-  const following = groups.slice(sourceIndex + 1);
+  if (sourceIndex < 0) return null;
+  const candidates = groupSyncTargetCandidates(groups, source);
   const targets = Array.isArray(onlyTargets)
-    ? onlyTargets.filter(t => t && t !== source && following.includes(t))
-    : following;
+    ? onlyTargets.filter(t => t && t !== source && candidates.includes(t))
+    : candidates;
   if (!targets.length) return null;
   return { s, groups, sourceIndex, targets };
 }
@@ -3884,7 +4494,7 @@ function syncGroupRefsToLater(kind, source, onlyTargets = null, opts = {}) {
   const pending = src.some(r => r?.uploading)
     || targets.some(t => (Array.isArray(t.refs?.[kind]) ? t.refs[kind] : []).some(r => r?.uploading));
   if (pending) {
-    toast(`组1或后续组还有${label}正在上传，请等上传完成后再同步`, 'warn', 6000);
+    toast(`本组或所选组还有${label}正在上传，请等上传完成后再同步`, 'warn', 6000);
     return;
   }
   const copied = src.map(r => {
@@ -3895,11 +4505,11 @@ function syncGroupRefsToLater(kind, source, onlyTargets = null, opts = {}) {
   const targetsWith = targets.filter(t => (Array.isArray(t.refs?.[kind]) ? t.refs[kind] : []).length);
   if (targetsWith.length && !opts.skipOverwriteConfirm) {
     const action = copied.length
-      ? `用组1的 ${copied.length} 个${label}（连同单素材设置）替换后面 ${targetsWith.length} 个组中已有的${label}`
-      : `清空后面 ${targetsWith.length} 个组中已有的${label}`;
+      ? `用本组的 ${copied.length} 个${label}（连同单素材设置）替换所选 ${targetsWith.length} 个组中已有的${label}`
+      : `清空所选 ${targetsWith.length} 个组中已有的${label}`;
     if (!confirm(`${action}？\n继续后这些组原有的${label}及其单独设置会被覆盖，提示词不会改变。`)) return;
   } else if (!copied.length && !targetsWith.length) {
-    toast(`组1和所选组都没有${label}，无需同步`, 'ok', 3400);
+    toast(`本组和所选组都没有${label}，无需同步`, 'ok', 3400);
     return;
   }
   for (const t of targets) {
@@ -3909,7 +4519,7 @@ function syncGroupRefsToLater(kind, source, onlyTargets = null, opts = {}) {
   }
   saveProject({ settings: ctx.s });
   renderGroups(source.id);
-  toast(`已将组1的${label}${copied.length ? `（${copied.length} 个，含单素材设置）` : ''}${kind === 'audio' ? '及音频驱动状态' : ''}同步到所选 ${targets.length} 个组`, 'ok', 6000);
+  toast(`已将本组的${label}${copied.length ? `（${copied.length} 个，含单素材设置）` : ''}${kind === 'audio' ? '及音频驱动状态' : ''}同步到所选 ${targets.length} 个组`, 'ok', 6000);
 }
 function syncGroupQuickFieldToLater(field, source, onlyTargets = null) {
   const ctx = _groupSyncContext(source, onlyTargets);
@@ -3940,14 +4550,14 @@ function syncGroupQuickFieldToLater(field, source, onlyTargets = null) {
         }
       }
     }
-    message = `已将组1的画面比例 ${source.ratio || '（空）'} 同步到所选 ${targets.length} 个组（各组按自己的 MP 档位匹配新分辨率）`;
+    message = `已将本组的画面比例 ${source.ratio || '（空）'} 同步到所选 ${targets.length} 个组（各组按自己的 MP 档位匹配新分辨率）`;
   } else if (field === 'size') {
     for (const t of targets) {
       t.size = source.size;
       t.mp = source.mp;
       t.auto_size = !!source.auto_size;
     }
-    message = `已将组1的分辨率 ${source.size || '（空）'}${source.auto_size ? '（自适应）' : ''} 同步到所选 ${targets.length} 个组`;
+    message = `已将本组的分辨率 ${source.size || '（空）'}${source.auto_size ? '（自适应）' : ''} 同步到所选 ${targets.length} 个组`;
   } else if (field === 'frames') {
     const srcFrames = Number(source.frames) || 73;
     let aligned = 0;
@@ -3957,8 +4567,8 @@ function syncGroupQuickFieldToLater(field, source, onlyTargets = null) {
       t.frames = next;
     }
     message = aligned
-      ? `已将组1的有效成片时长同步到所选 ${targets.length} 个组（${aligned} 个无缝组按可用帧档位对齐）`
-      : `已将组1的有效成片时长 ${framesToSeconds(srcFrames).toFixed(2)}s 同步到所选 ${targets.length} 个组`;
+      ? `已将本组的有效成片时长同步到所选 ${targets.length} 个组（${aligned} 个无缝组按可用帧档位对齐）`
+      : `已将本组的有效成片时长 ${framesToSeconds(srcFrames).toFixed(2)}s 同步到所选 ${targets.length} 个组`;
   } else if (field === 'seed') {
     const mode = seedModeOf(source);
     for (const t of targets) {
@@ -3966,7 +4576,7 @@ function syncGroupQuickFieldToLater(field, source, onlyTargets = null) {
       t.seed_mode = mode;
     }
     const shown = Number(source.seed) > 0 ? source.seed : -1;
-    message = `已将组1的 Seed ${shown}（${SEED_MODE_META[mode]?.label || mode}）同步到所选 ${targets.length} 个组`;
+    message = `已将本组的 Seed ${shown}（${SEED_MODE_META[mode]?.label || mode}）同步到所选 ${targets.length} 个组`;
   } else {
     return;
   }
@@ -3987,7 +4597,7 @@ function syncGroupAdvancedToLater(source, onlyTargets = null, opts = {}) {
   for (const t of targets) advEnsureState(t);
   const existing = targets.filter(_targetHasAdvancedData);
   if (existing.length && !opts.skipOverwriteConfirm) {
-    const ok = confirm(`将用组1的全部 Tela 官方高级功能（启用状态和保留参数）覆盖后面 ${existing.length} 个组已有的高级配置？\n提示词、基础参考素材、比例 / 分辨率 / 时长 / Seed 不会被改动；中间帧锚定也不会被同步。`);
+    const ok = confirm(`将用本组的全部 Tela 官方高级功能（启用状态和保留参数）覆盖所选 ${existing.length} 个组已有的高级配置？\n提示词、基础参考素材、比例 / 分辨率 / 时长 / Seed 不会被改动；中间帧锚定也不会被同步。`);
     if (!ok) return;
   }
   for (const t of targets) {
@@ -4001,7 +4611,7 @@ function syncGroupAdvancedToLater(source, onlyTargets = null, opts = {}) {
   }
   saveProject({ settings: ctx.s });
   renderGroups(source.id);
-  toast(`已将组1的全部 Tela 官方高级功能（启用状态与参数）同步到所选 ${targets.length} 个组（不含中间帧锚定）`, 'ok', 6200);
+  toast(`已将本组的全部 Tela 官方高级功能（启用状态与参数）同步到所选 ${targets.length} 个组（不含中间帧锚定）`, 'ok', 6200);
 }
 
 function syncGroupSeamlessToLater(source, onlyTargets = null) {
@@ -4039,14 +4649,17 @@ function requestGroupSync(key, source) {
   if (!ctx) return;
   const info = GROUP_SYNC_INFO[key];
   if (!info) return;
-  // With only two groups in the project there is exactly one possible target.
-  // Once the project has 3+ groups, always show the picker (even when a group
-  // near the end has only one later group), so the target list is explicit and
-  // never includes group 1 or groups before the current one.
+  // With only two groups in the project there is exactly one possible target
+  // (group 1 -> group 2). Once the project has 3+ groups, always show the
+  // picker so the target list is explicit and can include earlier or later
+  // groups; group 1 itself is never a target for groups 2+.
   if ((ctx.groups || []).length <= 2) {
     runGroupSyncSelection(key, source, ctx.targets, false);
     return;
   }
+  const scopeText = ctx.sourceIndex === 0
+    ? '可选目标：本组之后的其它生成组'
+    : '可选目标：除组1和本组以外的其它生成组（可包含更早或更晚的组）';
   const rows = ctx.targets.map(t => `<label class="sync-target-option">
       <input type="checkbox" class="sync-target-cb" value="${escHtml(t.id)}" checked>
       <span>第 ${ctx.groups.indexOf(t) + 1} 组 · ${escHtml(t.name || t.id || '未命名')}</span>
@@ -4054,6 +4667,7 @@ function requestGroupSync(key, source) {
   const dialog = el(`<div class="col sync-target-dialog">
     <h3>${escHtml(info.title)} — 选择目标组</h3>
     <div class="muted sync-target-desc">${escHtml(info.description)}</div>
+    <div class="muted sync-target-scope">${escHtml(scopeText)}</div>
     <div class="sync-target-toolbar">
       <label class="sync-target-master"><input type="checkbox" class="sync-target-all" checked><span>全选</span></label>
       <button type="button" class="btn small ghost sync-target-none">全部不选</button>
@@ -4141,11 +4755,11 @@ function renderGroupRefs(g, wrap) {
   g.refs ||= { image: [], video: [], audio: [] };
   wrap.innerHTML = '';
   const groups = st().gen_groups || [];
-  const isSyncSource = groups[0] === g && groups.length > 1;
+  const isSyncSource = groupSyncTargetCandidates(groups, g).length > 0;
   const syncTitles = {
-    image: '把组1的图片参考（含每张图的 mp / :prompt / :w 等单独设置）同步到后续组',
-    video: '把组1的视频参考（含裁剪 / 帧率 / 分辨率 / 音轨 / :prompt / :w）同步到后续组',
-    audio: '把组1的音频参考及「音频驱动（口播）」状态同步到后续组',
+    image: '把本组的图片参考（含每张图的 mp / :prompt / :w 等单独设置）同步到所选其它组',
+    video: '把本组的视频参考（含裁剪 / 帧率 / 分辨率 / 音轨 / :prompt / :w）同步到所选其它组',
+    audio: '把本组的音频参考及「音频驱动（口播）」状态同步到所选其它组',
   };
   for (const kind of ['image', 'video', 'audio']) {
     const label = { image: '图片参考', video: '视频参考', audio: '音频参考' }[kind];
@@ -7146,10 +7760,4136 @@ function overlapHint(c) {
 }
 
 // ------------------------------------------------------ clips
-function renderClips(holder) {
+function _newClipId(prefix = 'clip') {
+  _clipIdSeq += 1;
+  return `${prefix}_${Date.now().toString(36)}_${_clipIdSeq}_${Math.random().toString(36).slice(2, 7)}`;
+}
+function ensureClipIds(order) {
+  let changed = false;
+  for (const c of order || []) {
+    if (!c.clip_id) {
+      c.clip_id = _newClipId(c.job_id || 'clip');
+      changed = true;
+    }
+  }
+  return changed;
+}
+function _tlExtraTracks() {
+  const s = st();
+  if (!Array.isArray(s.timeline_tracks)) s.timeline_tracks = [];
+  s.timeline_tracks = s.timeline_tracks.filter(t => t && (t.kind === 'video' || t.kind === 'audio'));
+  for (const t of s.timeline_tracks) {
+    if (!t.id) t.id = `trk_${t.kind}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    if (!Array.isArray(t.clips)) t.clips = [];
+    if (typeof t.locked !== 'boolean') t.locked = false;
+    if (typeof t.visible !== 'boolean') t.visible = true;
+    if (typeof t.muted !== 'boolean') t.muted = false;
+    for (const c of t.clips) {
+      if (!c.clip_id) c.clip_id = _newClipId('track');
+      if (!Number.isFinite(Number(c.start_frame))) c.start_frame = 0;
+    }
+  }
+  return s.timeline_tracks;
+}
+function _tlEnsureLaneState() {
+  const s = st();
+  if (!s.timeline_lane_state || typeof s.timeline_lane_state !== 'object') s.timeline_lane_state = {};
+  for (const key of ['v1']) {
+    const cur = s.timeline_lane_state[key] || (s.timeline_lane_state[key] = {});
+    if (typeof cur.locked !== 'boolean') cur.locked = false;
+    if (typeof cur.visible !== 'boolean') cur.visible = true;
+    if (typeof cur.muted !== 'boolean') cur.muted = false;
+  }
+  return s.timeline_lane_state;
+}
+function _tlLaneState(key) {
+  if (key === 'v1') return _tlEnsureLaneState()[key];
+  return _tlExtraTracks().find(t => t.id === key) || null;
+}
+function _tlToggleLaneFlag(key, flag) {
+  const lane = _tlLaneState(key);
+  if (!lane || !['locked', 'visible', 'muted'].includes(flag)) return false;
+  lane[flag] = !lane[flag];
+  saveProject({ settings: st() });
+  return true;
+}
+function _tlV1Locked() {
+  return !!_tlEnsureLaneState().v1.locked;
+}
+function _tlBaseVideoVisible() {
+  return _tlEnsureLaneState().v1.visible !== false;
+}
+function _tlBaseAudioEnabled() {
+  return !_tlEnsureLaneState().v1.muted;
+}
+function _tlMarkers() {
+  const s = st();
+  if (!Array.isArray(s.timeline_markers)) s.timeline_markers = [];
+  s.timeline_markers = [...new Set(s.timeline_markers.map(v => Math.round(Number(v))).filter(v => Number.isFinite(v) && v >= 0))]
+    .sort((a, b) => a - b);
+  return s.timeline_markers;
+}
+const _tlTelaSpecCache = new Map();
+const _tlTelaSpecResult = new Map();
+const _tlTelaSpecDone = new Set();
+function _tlFetchTelaSpec(path) {
+  if (!path) return Promise.resolve(null);
+  if (_tlTelaSpecCache.has(path)) return _tlTelaSpecCache.get(path);
+  const p = api.telaFromInspect(path)
+    .then(r => {
+      const spec = r?.spec || null;
+      _tlTelaSpecResult.set(path, spec);
+      _tlTelaSpecDone.add(path);
+      return spec;
+    })
+    .catch(() => {
+      _tlTelaSpecResult.set(path, null);
+      _tlTelaSpecDone.add(path);
+      return null;
+    });
+  _tlTelaSpecCache.set(path, p);
+  return p;
+}
+function _tlTelaSpecChecked(path) {
+  return _tlTelaSpecDone.has(path);
+}
+function _tlClipJob(c) {
+  if (!c) return null;
+  const byId = c.job_id ? (jobs || []).find(j => j.id === c.job_id) : null;
+  if (byId) return byId;
+  return _workJobForPath(jobs, c.output_path) || _workJobForPath(jobs, c.source_path) || null;
+}
+function _tlNormTransform(c) {
+  const t = c?.transform && typeof c.transform === 'object' ? c.transform : {};
+  const n = (v, d) => { const x = Number(v); return Number.isFinite(x) ? x : d; };
+  const cx = n(t.x, 0.5), cy = n(t.y, 0.5);
+  return {
+    x: Math.max(0, Math.min(1, cx)),
+    y: Math.max(0, Math.min(1, cy)),
+    w: Math.max(0.02, Math.min(2, n(t.w, 1))),
+    h: Math.max(0.02, Math.min(2, n(t.h, 1))),
+    lock: t.lock !== false,
+    fit: ['contain', 'cover', 'fill'].includes(t.fit) ? t.fit : 'contain',
+  };
+}
+const TL_ADJ_TABS = [
+  ['video', '画面'], ['audio', '音频'], ['speed', '变速'],
+  ['color', '调色'], ['marker', '标记'], ['info', '片段信息'],
+];
+const TL_ADJ_COLOR_KEYS = [
+  ['temperature', '色温'], ['tint', '色调'], ['brightness', '亮度'],
+  ['contrast', '对比度'], ['highlights', '高光'], ['shadows', '阴影'],
+  ['saturation', '饱和度'], ['sharpness', '锐化'], ['fade', '褪色'],
+  ['vignette', '暗角'],
+];
+function _tlDefaultAdjust() {
+  return {
+    video: {
+      opacity: 100, scale: 100, x: 50, y: 50, rotation: 0,
+      mirror_x: false, mirror_y: false,
+      crop: { left: 0, top: 0, right: 0, bottom: 0 },
+    },
+    audio: { volume: 0, fade_in: 0, fade_out: 0, denoise: 'off' },
+    speed: { factor: 1, pitch: false, reverse: false },
+    color: {
+      temperature: 0, tint: 0, brightness: 0, contrast: 0,
+      highlights: 0, shadows: 0, saturation: 0, sharpness: 0,
+      fade: 0, vignette: 0,
+    },
+    key: {
+      mode: 'off', color: '#00ff00', similarity: 30, blend: 10, spill: false,
+    },
+    mask: {
+      shape: 'none', x: 50, y: 50, w: 60, h: 60,
+      rotation: 0, feather: 8, invert: false,
+    },
+  };
+}
+function _tlAdjClamp(v, d, lo, hi) {
+  const n = Number(v);
+  const x = Number.isFinite(n) ? n : d;
+  return Math.max(lo, Math.min(hi, x));
+}
+function _tlNormAdjust(raw) {
+  const d = _tlDefaultAdjust();
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const rv = r.video && typeof r.video === 'object' ? r.video : {};
+  const rc = rv.crop && typeof rv.crop === 'object' ? rv.crop : {};
+  const ra = r.audio && typeof r.audio === 'object' ? r.audio : {};
+  const rs = r.speed && typeof r.speed === 'object' ? r.speed : {};
+  const rcol = r.color && typeof r.color === 'object' ? r.color : {};
+  d.video.opacity = _tlAdjClamp(rv.opacity, 100, 0, 100);
+  d.video.scale = _tlAdjClamp(rv.scale, 100, 10, 300);
+  d.video.x = _tlAdjClamp(rv.x, 50, 0, 100);
+  d.video.y = _tlAdjClamp(rv.y, 50, 0, 100);
+  d.video.rotation = _tlAdjClamp(rv.rotation, 0, -180, 180);
+  d.video.mirror_x = !!rv.mirror_x;
+  d.video.mirror_y = !!rv.mirror_y;
+  for (const k of ['left', 'top', 'right', 'bottom']) {
+    d.video.crop[k] = _tlAdjClamp(rc[k], 0, 0, 45);
+  }
+  d.audio.volume = _tlAdjClamp(ra.volume, 0, -60, 12);
+  d.audio.fade_in = _tlAdjClamp(ra.fade_in, 0, 0, 30);
+  d.audio.fade_out = _tlAdjClamp(ra.fade_out, 0, 0, 30);
+  d.audio.denoise = ['off', 'low', 'mid', 'high'].includes(ra.denoise) ? ra.denoise : 'off';
+  d.speed.factor = _tlAdjClamp(rs.factor, 1, 0.25, 4);
+  d.speed.pitch = !!rs.pitch;
+  d.speed.reverse = !!rs.reverse;
+  for (const [k] of TL_ADJ_COLOR_KEYS) {
+    const isAbs = k === 'sharpness' || k === 'fade' || k === 'vignette';
+    d.color[k] = _tlAdjClamp(rcol[k], 0, isAbs ? 0 : -100, isAbs ? 100 : 100);
+  }
+  const rk = r.key && typeof r.key === 'object' ? r.key : {};
+  const rm = r.mask && typeof r.mask === 'object' ? r.mask : {};
+  d.key.mode = ['off', 'green', 'blue', 'black', 'white', 'custom'].includes(rk.mode)
+    ? rk.mode : 'off';
+  d.key.color = /^#[0-9a-fA-F]{6}$/.test(String(rk.color || ''))
+    ? String(rk.color) : '#00ff00';
+  d.key.similarity = _tlAdjClamp(rk.similarity, 30, 0, 100);
+  d.key.blend = _tlAdjClamp(rk.blend, 10, 0, 100);
+  d.key.spill = !!rk.spill;
+  d.mask.shape = ['none', 'rectangle', 'ellipse', 'linear'].includes(rm.shape)
+    ? rm.shape : 'none';
+  d.mask.x = _tlAdjClamp(rm.x, 50, 0, 100);
+  d.mask.y = _tlAdjClamp(rm.y, 50, 0, 100);
+  d.mask.w = _tlAdjClamp(rm.w, 60, 1, 100);
+  d.mask.h = _tlAdjClamp(rm.h, 60, 1, 100);
+  d.mask.rotation = _tlAdjClamp(rm.rotation, 0, -180, 180);
+  d.mask.feather = _tlAdjClamp(rm.feather, 8, 0, 50);
+  d.mask.invert = !!rm.invert;
+  return d;
+}
+function _tlClipAdjust(c) {
+  return _tlNormAdjust(c?.adjust);
+}
+function _tlSetAdjPath(obj, key, value) {
+  const parts = String(key).split('.');
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+    cur = cur[parts[i]];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+function _tlAdjSliderHtml(key, label, value, min, max, step, unit, disabled = false) {
+  const v = Number(value);
+  const shown = Number.isFinite(v) ? Math.round(v * 100) / 100 : 0;
+  const dis = disabled ? ' disabled' : '';
+  return `<label class="tl-adj-row"><span class="tl-adj-label">${escHtml(label)}</span>
+    <input class="tl-adj-range" type="range" data-adj-key="${escHtml(key)}" min="${min}" max="${max}" step="${step}" value="${shown}"${dis}>
+    <input class="tl-adj-num" type="number" data-adj-key="${escHtml(key)}" min="${min}" max="${max}" step="${step}" value="${shown}"${dis}>
+    <span class="tl-adj-unit">${escHtml(unit || '')}</span></label>`;
+}
+function _tlAdjCheckHtml(key, label, checked, disabled = false) {
+  return `<label class="tl-adj-check${disabled ? ' disabled' : ''}"><input type="checkbox" data-adj-key="${escHtml(key)}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}><span>${escHtml(label)}</span></label>`;
+}
+function _tlAdjSelectHtml(key, label, value, options, disabled = false) {
+  return `<label class="tl-adj-row tl-adj-selectrow"><span class="tl-adj-label">${escHtml(label)}</span>
+    <select class="tl-adj-select" data-adj-key="${escHtml(key)}"${disabled ? ' disabled' : ''}>${options.map(([v, t]) => `<option value="${escHtml(v)}"${String(v) === String(value) ? ' selected' : ''}>${escHtml(t)}</option>`).join('')}</select></label>`;
+}
+function _tlBuildMergeParams(order) {
+  const overlays = [];
+  const audio_tracks = [];
+  const lanes = _tlEnsureLaneState();
+  const trNum = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
+  for (const t of _tlExtraTracks()) {
+    if (t.visible === false) continue;
+    for (const c of t.clips || []) {
+      if (!c.output_path) continue;
+      const item = {
+        path: c.output_path,
+        start_frame: Math.max(0, Math.round(Number(c.start_frame) || 0)),
+        trim_start: Number(c.trim_start) || 0,
+        trim_end: c.trim_end === null || c.trim_end === undefined || c.trim_end === '' ? null : Number(c.trim_end),
+      };
+      if (t.kind === 'audio') {
+        if (t.muted) continue;
+        item.volume = Math.max(0, Math.min(4, Number(c.volume ?? 1) || 1));
+        audio_tracks.push(item);
+      } else {
+        item.muted = !!t.muted;
+        const adjFull = _tlNormAdjust(c.adjust);
+        const adjV = adjFull.video;
+        if (c.transform && typeof c.transform === 'object') {
+          item.transform = {
+            x: trNum(c.transform.x, 0.5),
+            y: trNum(c.transform.y, 0.5),
+            w: Math.max(0.02, trNum(c.transform.w, 1)),
+            h: Math.max(0.02, trNum(c.transform.h, 1)),
+            fit: ['contain', 'cover', 'fill'].includes(c.transform.fit) ? c.transform.fit : 'contain',
+          };
+        }
+        item.opacity = adjV.opacity;
+        item.rotation = adjV.rotation;
+        item.mirror_x = adjV.mirror_x;
+        item.mirror_y = adjV.mirror_y;
+        item.crop = { ...adjV.crop };
+        item.key = JSON.parse(JSON.stringify(adjFull.key));
+        item.mask = JSON.parse(JSON.stringify(adjFull.mask));
+        overlays.push(item);
+      }
+    }
+  }
+  return {
+    clips: order.map(c => ({
+      path: c.output_path, trim_start: c.trim_start || 0, trim_end: c.trim_end ?? null,
+      color_match: c.color_match !== false, transition_in: c.transition_in || 'none',
+      transition_seconds: c.transition_seconds ?? 0.4,
+      seamless: !!c.seamless,
+      overlap_frames: overlapFramesOf(c),
+      overlap_trim: c.overlap_trim || 'none',
+    })),
+    overlays,
+    audio_tracks,
+    base_visible: lanes.v1.visible !== false,
+    base_audio: !lanes.v1.muted,
+    edit: {
+      color_match_strength: clipStrength,
+      color_match_base: 0,
+      color_match_mode: 'seam',
+      audio_mode: clipAudio,
+      merge_encoder: st().merge_encoder || 'x264',
+    },
+  };
+}
+function _openExactPreviewModal(job) {
+  if (!job?.output_path) return;
+  const content = el(`<div class="col" style="width:min(1100px,92vw);max-width:92vw;gap:10px">
+    <div class="row"><h3 class="grow">🎯 精确预览（FFmpeg 渲染）</h3><button class="btn small ghost" id="exact-close" type="button">关闭</button></div>
+    <div class="muted">按当前时间线合成，包含过渡、叠加视频轨和独立音频轨；精确预览已生成，可直接播放对照。</div>
+    <video class="exact-preview-video" controls autoplay playsinline src="${mediaUrl(job.output_path)}" style="width:100%;max-height:72vh;background:#000;border-radius:10px"></video>
+    <div class="row"><span class="muted grow">${escHtml(job.title || '')}</span><button class="btn small ghost" id="exact-open" type="button">📂 打开预览文件夹</button></div>
+  </div>`);
+  openModal(content);
+  content.querySelector('#exact-close').onclick = closeModal;
+  content.querySelector('#exact-open').onclick = () => {
+    api.openProjectFolder(pid, 'previews').catch(e => toast(`打开失败：${e.message}`, 'err', 5000));
+  };
+}
+function _tlLaneControlsHtml(key, importKind) {
+  const lane = _tlLaneState(key) || { locked: false, visible: true, muted: false };
+  const isExtra = key !== 'v1';
+  const importTitle = key === 'v1'
+    ? '导入视频/图片到 V1（播放头位置）'
+    : importKind === 'audio' ? '导入音频到此轨道' : '导入视频/图片到此轨道';
+  const lockTitle = lane.locked ? '解锁轨道' : '锁定轨道';
+  return `<div class="tl-label-actions">
+    <button class="tl-tbtn tl-track-import" type="button" data-lane-key="${escHtml(key)}" data-import-kind="${escHtml(importKind)}" title="${importTitle}" aria-label="${importTitle}">＋</button>
+    <button class="tl-tbtn tl-tlock${lane.locked ? ' on' : ''}" type="button" data-lane-key="${escHtml(key)}" title="${lockTitle}" aria-label="锁定/解锁轨道">${lane.locked ? '🔒' : '🔓'}</button>
+    <button class="tl-tbtn tl-tvis${lane.visible ? ' on' : ''}" type="button" data-lane-key="${escHtml(key)}" title="${lane.visible ? '隐藏轨道（不参与预览/生成）' : '显示轨道（参与预览/生成）'}" aria-label="显示/隐藏轨道">${lane.visible ? '👁' : '🚫'}</button>
+    <button class="tl-tbtn tl-tmute${lane.muted ? ' on' : ''}" type="button" data-lane-key="${escHtml(key)}" title="${lane.muted ? '开启轨道声音' : '静音轨道'}" aria-label="静音/开启轨道">${lane.muted ? '🔇' : '🔊'}</button>
+    ${isExtra ? `<button class="tl-tbtn tl-track-delete danger" type="button" data-lane-key="${escHtml(key)}" title="删除这条轨道（不删除源文件）" aria-label="删除轨道">✕</button>` : ''}
+  </div>`;
+}
+function _tlLaneLabelHtml(key, cls, name, sub, height, importKind) {
+  const style = height ? ` style="flex:0 0 ${height}px;height:${height}px"` : '';
+  return `<div class="tl-track-label ${cls}" data-lane-key="${escHtml(key)}"${style}>
+    <div class="tl-label-name">${escHtml(name)}<span>${escHtml(sub)}</span></div>
+    ${_tlLaneControlsHtml(key, importKind)}
+  </div>`;
+}
+function _tlFmtTC(frame) {
+  const f = Math.max(0, Math.round(Number(frame) || 0));
+  const total = Math.floor(f / TL_FPS);
+  const mm = Math.floor(total / 60);
+  const ss = total % 60;
+  const ff = f % TL_FPS;
+  return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}:${String(ff).padStart(2, '0')}`;
+}
+function _tlClock(sec) {
+  const t = Math.max(0, Number(sec) || 0);
+  return `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+}
+function _tlRulerLabel(frame) {
+  const f = Math.max(0, Math.round(Number(frame) || 0));
+  const ff = f % TL_FPS;
+  if (ff !== 0) return `${ff}f`;
+  const totalSec = Math.floor(f / TL_FPS);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+    : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+function _tlRulerStep(px) {
+  return _TL_RULER_STEPS.find(f => (f / TL_FPS) * px >= _TL_RULER_MIN_PX)
+    || _TL_RULER_STEPS[_TL_RULER_STEPS.length - 1];
+}
+function _timelineClipRange(c, info) {
+  if (!c || !info || info.error) return null;
+  const total = Math.max(1, Math.round(
+    Number(info.normalized_frames || info.frames) ||
+    (Number(info.duration || 0) * TL_FPS) || 1));
+  const clampF = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const ts = clampF(Math.round((Number(c.trim_start) || 0) * TL_FPS), 0, total);
+  let te = c.trim_end === null || c.trim_end === undefined || c.trim_end === ''
+    ? total : clampF(Math.round(Number(c.trim_end) * TL_FPS), 0, total);
+  let start = ts, end = te;
+  const ov = Math.max(1, Number(overlapFramesOf(c)) || 39);
+  if ((c.overlap_trim || 'none') === 'head') start += ov;
+  if ((c.overlap_trim || 'none') === 'tail') end -= ov;
+  start = clampF(start, 0, total);
+  end = clampF(end, 0, total);
+  if (end <= start) return null;
+  return { totalFrames: total, effStart: start, effEnd: end, durationFrames: end - start };
+}
+function _timelineCollectRanges(order) {
+  const ranges = [];
+  const missing = [];
+  const bad = [];
+  let tl = 0;
+  for (let i = 0; i < order.length; i++) {
+    const c = order[i];
+    if (!c.output_path) { bad.push(c); continue; }
+    const info = _tlMeta.get(c.output_path);
+    if (!info) { missing.push(c); continue; }
+    const r = _timelineClipRange(c, info);
+    if (!r) { bad.push(c); continue; }
+    ranges.push({ ...r, clip: c, index: i, tlStart: tl, tlEnd: tl + r.durationFrames });
+    tl += r.durationFrames;
+  }
+  return {
+    ranges, totalFrames: tl,
+    ready: missing.length === 0 && bad.length === 0 && ranges.length === order.length,
+    missing, bad,
+  };
+}
+function _timelineLoadMeta(order, holder) {
+  let pending = false;
+  for (const c of order) {
+    const p = c.output_path;
+    if (!p || _tlMeta.has(p)) continue;
+    pending = true;
+    if (_tlMetaPending.has(p)) continue;
+    const promise = api.probeVideo(p, TL_FPS)
+      .then(info => { _tlMeta.set(p, info || {}); })
+      .catch(e => { _tlMeta.set(p, { error: e.message || '读取视频信息失败' }); })
+      .finally(() => {
+        _tlMetaPending.delete(p);
+        clearTimeout(_tlMetaRefreshTimer);
+        _tlMetaRefreshTimer = setTimeout(() => {
+          if (holder && holder.isConnected && pid) renderClips(holder, true);
+        }, 40);
+      });
+    _tlMetaPending.set(p, promise);
+  }
+  return pending;
+}
+function _tlHistoryState() {
+  if (_tlHistory.pid !== pid) _tlHistory = { pid, undo: [], redo: [] };
+  return _tlHistory;
+}
+function _tlHistorySnapshot(order = clipsArr()) {
+  return JSON.stringify({ v: 2, clips: order, tracks: st().timeline_tracks || [] });
+}
+function _tlPushUndo(order = clipsArr()) {
+  const h = _tlHistoryState();
+  h.undo.push(_tlHistorySnapshot(order));
+  if (h.undo.length > 80) h.undo.shift();
+  h.redo = [];
+}
+function _tlRestoreSnapshot(snapshot, holder) {
+  const restored = JSON.parse(snapshot);
+  const arr = clipsArr();
+  let tracks;
+  if (Array.isArray(restored)) {
+    arr.splice(0, arr.length, ...restored);
+  } else {
+    arr.splice(0, arr.length, ...(restored.clips || []));
+    tracks = Array.isArray(restored.tracks) ? restored.tracks : [];
+  }
+  ensureClipIds(arr);
+  if (tracks !== undefined) st().timeline_tracks = tracks;
+  saveProject({ clips: arr, settings: st() });
+  if (holder && holder.isConnected) renderClips(holder, true);
+}
+function _tlUndoClips(holder) {
+  const h = _tlHistoryState();
+  if (!h.undo.length) return;
+  h.redo.push(_tlHistorySnapshot());
+  _tlRestoreSnapshot(h.undo.pop(), holder);
+}
+function _tlRedoClips(holder) {
+  const h = _tlHistoryState();
+  if (!h.redo.length) return;
+  h.undo.push(_tlHistorySnapshot());
+  _tlRestoreSnapshot(h.redo.pop(), holder);
+}
+function _stopTimelinePreview() {
+  if (_tlPreviewCleanup) {
+    const cleanup = _tlPreviewCleanup;
+    _tlPreviewCleanup = null;
+    try { cleanup(); } catch { /* */ }
+  }
+  if (_tlPreviewRaf) {
+    cancelAnimationFrame(_tlPreviewRaf);
+    _tlPreviewRaf = 0;
+  }
+  if (_tlPreviewVideo) {
+    try { _tlPreviewVideo.pause(); } catch { /* */ }
+    _tlPreviewVideo = null;
+  }
+  _tlStopPreviewAudio();
+}
+
+function _tlThumbKey(path, frame) {
+  return `${path}|${Math.max(0, Math.round(Number(frame) || 0))}`;
+}
+function _captureTimelineFrame(path, timeSec) {
+  return new Promise((resolve, reject) => {
+    const v = document.createElement('video');
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = 'auto';
+    let finished = false;
+    let timer = 0;
+    const finish = (err, url) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      try { v.pause(); } catch { /* */ }
+      v.removeAttribute('src');
+      try { v.load(); } catch { /* */ }
+      if (err) reject(err); else resolve(url);
+    };
+    timer = setTimeout(() => finish(new Error('缩略图读取超时')), 15000);
+    v.addEventListener('error', () => finish(new Error('缩略图读取失败')), { once: true });
+    v.addEventListener('loadedmetadata', () => {
+      const dur = Number(v.duration);
+      let t = Math.max(0, Number(timeSec) || 0);
+      if (Number.isFinite(dur) && dur > 0) t = Math.min(t, Math.max(0, dur - 0.001));
+      const draw = () => {
+        try {
+          if (v.readyState < 2) {
+            v.addEventListener('loadeddata', draw, { once: true });
+            return;
+          }
+          const vw = Number(v.videoWidth) || 160;
+          const vh = Number(v.videoHeight) || 90;
+          const cv = document.createElement('canvas');
+          cv.width = 160;
+          cv.height = Math.max(1, Math.round(160 * vh / vw));
+          cv.getContext('2d').drawImage(v, 0, 0, cv.width, cv.height);
+          finish(null, cv.toDataURL('image/jpeg', 0.72));
+        } catch (e) {
+          finish(e);
+        }
+      };
+      if (t > 0.001) {
+        v.addEventListener('seeked', draw, { once: true });
+        try { v.currentTime = t; } catch (e) { finish(e); }
+      } else {
+        draw();
+      }
+    }, { once: true });
+    v.src = mediaUrl(path);
+    try { v.load(); } catch (e) { finish(e); }
+  });
+}
+function _pumpTimelineThumbs() {
+  while (_tlThumbActive < 3 && _tlThumbQueue.length) {
+    const job = _tlThumbQueue.shift();
+    _tlThumbActive += 1;
+    _captureTimelineFrame(job.path, job.frame / TL_FPS)
+      .then(url => {
+        _tlThumbCache.set(job.key, url || '');
+        if (_tlThumbCache.size > 240) _tlThumbCache.delete(_tlThumbCache.keys().next().value);
+        job.resolve(url || '');
+      })
+      .catch(() => {
+        _tlThumbCache.set(job.key, '');
+        if (_tlThumbCache.size > 240) _tlThumbCache.delete(_tlThumbCache.keys().next().value);
+        job.resolve('');
+      })
+      .finally(() => {
+        _tlThumbPending.delete(job.key);
+        _tlThumbActive -= 1;
+        _pumpTimelineThumbs();
+      });
+  }
+}
+function _queueTimelineThumb(path, frame) {
+  const key = _tlThumbKey(path, frame);
+  if (_tlThumbCache.has(key)) return Promise.resolve(_tlThumbCache.get(key));
+  if (_tlThumbPending.has(key)) return _tlThumbPending.get(key);
+  const promise = new Promise(resolve => {
+    _tlThumbQueue.push({
+      key, path, frame: Math.max(0, Math.round(Number(frame) || 0)), resolve,
+    });
+  });
+  _tlThumbPending.set(key, promise);
+  _pumpTimelineThumbs();
+  return promise;
+}
+
+function _tlWaveAudioContext() {
+  if (_tlWaveCtx) return _tlWaveCtx;
+  const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext
+    || window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  try { _tlWaveCtx = new Ctx(2, 1, 48000); } catch { return null; }
+  return _tlWaveCtx;
+}
+function _tlWavePeaks(audio) {
+  const n = _TL_WAVE_BUCKETS;
+  const peaks = new Float32Array(n);
+  const len = audio.length || 0;
+  if (!len) return peaks;
+  const chans = [];
+  for (let c = 0; c < audio.numberOfChannels; c++) chans.push(audio.getChannelData(c));
+  for (let b = 0; b < n; b++) {
+    const s = Math.floor(b * len / n);
+    let e = Math.floor((b + 1) * len / n);
+    if (e <= s) e = s + 1;
+    if (s >= len) break;
+    e = Math.min(len, e);
+    const step = Math.max(1, Math.floor((e - s) / 512));
+    let max = 0;
+    for (let i = s; i < e; i += step) {
+      for (const ch of chans) {
+        const v = ch[i] < 0 ? -ch[i] : ch[i];
+        if (v > max) max = v;
+      }
+    }
+    peaks[b] = max;
+  }
+  return peaks;
+}
+async function _tlDecodeWave(path) {
+  const resp = await fetch(mediaUrl(path));
+  if (!resp.ok) throw new Error(`waveform fetch ${resp.status}`);
+  const buf = await resp.arrayBuffer();
+  const ctx = _tlWaveAudioContext();
+  if (!ctx) throw new Error('audio context unavailable');
+  const audio = await ctx.decodeAudioData(buf);
+  return {
+    peaks: _tlWavePeaks(audio),
+    duration: Number(audio.duration) || (audio.length / (audio.sampleRate || 48000)),
+  };
+}
+function _tlPumpWaveQueue() {
+  while (_tlWaveActive < 2 && _tlWaveQueue.length) {
+    const job = _tlWaveQueue.shift();
+    _tlWaveActive += 1;
+    _tlDecodeWave(job.path)
+      .then(data => {
+        _tlWaveCache.set(job.path, data);
+        job.resolve(data);
+      })
+      .catch(() => {
+        _tlWaveCache.set(job.path, null);
+        job.resolve(null);
+      })
+      .finally(() => {
+        _tlWaveActive -= 1;
+        _tlWavePending.delete(job.path);
+        _tlPumpWaveQueue();
+      });
+  }
+}
+function _requestTimelineWave(path) {
+  if (!path) return Promise.resolve(null);
+  if (_tlWaveCache.has(path)) return Promise.resolve(_tlWaveCache.get(path));
+  if (_tlWavePending.has(path)) return _tlWavePending.get(path);
+  const promise = new Promise(resolve => { _tlWaveQueue.push({ path, resolve }); });
+  _tlWavePending.set(path, promise);
+  _tlPumpWaveQueue();
+  return promise;
+}
+function _tlWaveRenderSegment(seg, data) {
+  if (!seg?.isConnected || seg.dataset.waveDone === '1') return;
+  const note = seg.querySelector('.tl-wave-note');
+  if (!data || !data.peaks || !data.peaks.length || !(Number(data.duration) > 0)) {
+    seg.dataset.waveDone = '1';
+    seg.classList.add('tl-wave-empty');
+    if (note) note.textContent = '无音频波形';
+    return;
+  }
+  const startF = Number(seg.dataset.waveStart) || 0;
+  const endF = Number(seg.dataset.waveEnd) || 0;
+  if (endF <= startF) {
+    seg.dataset.waveDone = '1';
+    seg.classList.add('tl-wave-empty');
+    if (note) note.textContent = '无音频波形';
+    return;
+  }
+  const widthPx = Number(seg.dataset.waveWidth) || 0;
+  const n = Math.min(2048, Math.max(64, Math.ceil(widthPx / 3)));
+  const key = `${seg.dataset.wavePath}|${startF}|${endF}|${n}`;
+  let cached = _tlWavePathCache.get(key);
+  if (!cached) {
+    const peaks = data.peaks;
+    const cnt = peaks.length;
+    const totalSec = Number(data.duration);
+    const startSec = startF / TL_FPS;
+    const endSec = endF / TL_FPS;
+    const dur = Math.max(0.0001, endSec - startSec);
+    const hs = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const t0 = startSec + dur * i / n;
+      const t1 = startSec + dur * (i + 1) / n;
+      let amp = 0;
+      if (t1 > 0 && t0 < totalSec) {
+        const b0 = Math.max(0, Math.min(cnt, Math.floor(Math.max(0, t0) / totalSec * cnt)));
+        let b1 = Math.max(b0 + 1, Math.ceil(Math.min(totalSec, t1) / totalSec * cnt));
+        b1 = Math.min(cnt, b1);
+        for (let k = b0; k < b1; k++) if (peaks[k] > amp) amp = peaks[k];
+      }
+      hs[i] = amp > 0.0005 ? Math.max(1.1, Math.pow(Math.min(1, amp), 0.7) * 43) : 0.7;
+    }
+    let d = 'M0 50';
+    for (let i = 0; i < n; i++) d += `L${(i + 0.5).toFixed(1)} ${(50 - hs[i]).toFixed(1)}`;
+    d += `L${n} 50`;
+    for (let i = n - 1; i >= 0; i--) d += `L${(i + 0.5).toFixed(1)} ${(50 + hs[i]).toFixed(1)}`;
+    d += 'Z';
+    cached = { n, d };
+    _tlWavePathCache.set(key, cached);
+    if (_tlWavePathCache.size > 400) _tlWavePathCache.delete(_tlWavePathCache.keys().next().value);
+  }
+  seg.innerHTML = `<svg class="tl-wave-svg" viewBox="0 0 ${cached.n} 100" preserveAspectRatio="none" aria-hidden="true"><path d="${cached.d}"/></svg>`;
+  seg.classList.add('tl-wave-ready');
+  seg.dataset.waveDone = '1';
+}
+function _paintTimelineWaveforms(wrap) {
+  if (!wrap) return;
+  for (const seg of wrap.querySelectorAll('.tl-wave-seg')) {
+    const path = seg.dataset.wavePath || '';
+    if (!path) continue;
+    const cached = _tlWaveCache.get(path);
+    if (cached !== undefined) {
+      _tlWaveRenderSegment(seg, cached);
+      continue;
+    }
+    const note = seg.querySelector('.tl-wave-note');
+    if (note) note.textContent = '加载波形…';
+    _requestTimelineWave(path).then(data => {
+      if (seg.isConnected) _tlWaveRenderSegment(seg, data);
+    }).catch(() => {
+      if (seg.isConnected) _tlWaveRenderSegment(seg, null);
+    });
+  }
+}
+
+const _TL_DROP_VIDEO_EXTS = new Set(['mp4', 'mov', 'mkv', 'webm', 'm4v', 'avi']);
+const _TL_DROP_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'tif', 'tiff']);
+const _TL_DROP_AUDIO_EXTS = new Set(['mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wma']);
+function _tlDroppedMediaKind(file) {
+  const name = file?.name || '';
+  const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+  return _TL_DROP_VIDEO_EXTS.has(ext) ? 'video'
+    : _TL_DROP_IMAGE_EXTS.has(ext) ? 'image'
+    : _TL_DROP_AUDIO_EXTS.has(ext) ? 'audio' : '';
+}
+async function _tlImportDroppedMedia(file) {
+  const name = file?.name || 'media';
+  let kind = _tlDroppedMediaKind(file);
+  if (!kind) {
+    toast(`不支持的文件类型：${name}（支持视频、图片、音频）`, 'warn', 4600);
+    return null;
+  }
+  let up;
+  try {
+    up = await api.upload(file, pid, 'clip');
+  } catch (e) {
+    toast(`上传失败：${name} · ${e.message}`, 'err', 5200);
+    return null;
+  }
+  let path = up.path;
+  if (kind === 'image') {
+    try {
+      const conv = await api.convertImage({ path, project_id: pid, duration: 5, fps: TL_FPS });
+      if (!conv?.path) throw new Error('图片转视频没有返回路径');
+      path = conv.path;
+      kind = 'video';
+    } catch (e) {
+      toast(`图片转视频失败：${name} · ${e.message}`, 'err', 6200);
+      return null;
+    }
+  }
+  const info = await api.probeVideo(path, TL_FPS).catch(() => null);
+  if (!info || info.error) {
+    toast(`读取媒体信息失败：${name}`, 'warn', 4600);
+    return null;
+  }
+  _tlMeta.set(path, info);
+  const r = _timelineClipRange({ output_path: path, trim_start: 0, trim_end: null, overlap_trim: 'none', overlap_frames: RELAY_OVERLAP_DEFAULT }, info);
+  if (!r) {
+    toast(`无法读取该媒体的时长：${name}`, 'warn', 4600);
+    return null;
+  }
+  return { path, kind, title: name, durationFrames: r.durationFrames };
+}
+
+function renderTimelineEditor(holder, order) {
+  _tlToolCtx = null;
+  _tlStopPreviewAudio();
+  const FPS = TL_FPS;
+  const stamp = () => Date.now();
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const wrap = el('<div class="tl-shell"></div>');
+  wrap.tabIndex = -1;
+  if (!order.length) {
+    wrap.appendChild(el('<div class="tl-empty">还没有片段。视频生成完成会自动加入这里，也可以用上方「从作品库添加」加入外部素材；或直接把视频/图片拖到这里作为第一段 V1（之后可用「＋ 视频轨」「＋ 音频轨」继续添加）。</div>'));
+    const emptyHasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+    wrap.addEventListener('dragover', (e) => {
+      if (!emptyHasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      wrap.classList.add('tl-drop-files');
+    });
+    wrap.addEventListener('dragleave', (e) => {
+      if (e.relatedTarget && wrap.contains(e.relatedTarget)) return;
+      wrap.classList.remove('tl-drop-files');
+    });
+    wrap.addEventListener('drop', async (e) => {
+      const files = [...(e.dataTransfer?.files || [])];
+      if (!files.length) return;
+      e.preventDefault(); e.stopPropagation();
+      wrap.classList.remove('tl-drop-files');
+      toast(`正在导入 ${files.length} 个素材…`, 'info', 2600);
+      const added = [];
+      for (const file of files) {
+        const kind = _tlDroppedMediaKind(file);
+        if (kind === 'audio') {
+          toast('空时间线需要先有 V1：请先拖入视频或图片，再拖入音频', 'warn', 4600);
+          continue;
+        }
+        if (!kind) {
+          toast(`不支持的文件类型：${file?.name || 'media'}（支持视频、图片、音频）`, 'warn', 4600);
+          continue;
+        }
+        const item = await _tlImportDroppedMedia(file);
+        if (!item) continue;
+        added.push({
+          job_id: `ext_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+          clip_id: _newClipId('clip'),
+          output_path: item.path,
+          title: item.title,
+          isNew: false,
+          trim_start: 0, trim_end: null,
+          transition_in: 'none', transition_seconds: 0.4,
+          color_match: true,
+          overlap_frames: RELAY_OVERLAP_DEFAULT,
+          overlap_trim: 'none',
+          seamless: false,
+        });
+      }
+      if (!added.length) return;
+      _tlPushUndo(order);
+      order.push(...added);
+      _tlSelectedClipIds = new Set(added.map(c => c.clip_id));
+      _tlSelectedClipId = added[added.length - 1].clip_id;
+      _tlSelectionAllowEmpty = false;
+      saveProject({ clips: order, settings: st() });
+      if (holder && holder.isConnected) renderClips(holder, true);
+      toast(`已导入 ${added.length} 个片段到时间线 V1`, 'ok', 3400);
+    });
+    return wrap;
+  }
+  _timelineLoadMeta(order, holder);
+  const extraTracks = _tlExtraTracks();
+  const extraTrackClips = extraTracks.flatMap(t => t.clips || []);
+  if (extraTrackClips.length) _timelineLoadMeta(extraTrackClips, holder);
+  const view = _timelineCollectRanges(order);
+  if (!view.ready) {
+    if (view.bad.length) {
+      const names = view.bad.slice(0, 4).map(c => c.title || _fileNameOf(c.output_path)).join('、');
+      const box = el(`<div class="tl-empty">以下片段无法读取视频信息或修剪范围无效：${escHtml(names)}${view.bad.length > 4 ? ' 等' : ''}。请检查文件是否还在，或移出有问题的片段。</div>`);
+      const listEl = el('<div class="tl-error-list"></div>');
+      for (const c of view.bad) {
+        const row = el(`<div class="tl-error-row"><span>${escHtml(c.title || _fileNameOf(c.output_path) || '未命名片段')}</span><button class="btn small danger" type="button">移出</button></div>`);
+        row.querySelector('button').onclick = () => {
+          const idx = order.indexOf(c);
+          if (idx < 0) return;
+          if (!confirm(`从剪辑台移出「${c.title || _fileNameOf(c.output_path)}」？不会删除源文件。`)) return;
+          order.splice(idx, 1);
+          if (c.job_id && !String(c.job_id).startsWith('ext_')) {
+            const seen = st().seen_jobs ||= [];
+            if (!seen.includes(c.job_id)) seen.push(c.job_id);
+          }
+          saveProject({ clips: order, settings: st() });
+          renderClips(holder, true);
+        };
+        listEl.appendChild(row);
+      }
+      box.appendChild(listEl);
+      wrap.appendChild(box);
+    } else {
+      wrap.appendChild(el('<div class="tl-empty">正在读取片段帧数，稍候…</div>'));
+    }
+    return wrap;
+  }
+  let ranges = view.ranges;
+  let totalFrames = view.totalFrames;
+  _tlPlayheadFrame = clamp(Math.round(_tlPlayheadFrame), 0, totalFrames);
+  const validClipIds = new Set(ranges.map(r => r.clip.clip_id));
+  _tlSelectedClipIds = new Set([..._tlSelectedClipIds].filter(id => validClipIds.has(id)));
+  if (_tlSelectedClipIds.size) {
+    _tlSelectionAllowEmpty = false;
+  } else if (ranges.length && !_tlSelectionAllowEmpty) {
+    _tlSelectedClipIds.add(ranges[0].clip.clip_id);
+  }
+  if (!_tlSelectedClipIds.has(_tlSelectedClipId)) {
+    _tlSelectedClipId = [..._tlSelectedClipIds][0] || '';
+  }
+  if (_tlSelectedExtra && !extraTracks.some(t => t.id === _tlSelectedExtra.trackId
+      && t.clips.some(c => c.clip_id === _tlSelectedExtra.clipId))) {
+    _tlSelectedExtra = null;
+  }
+  const px = clamp(Number(_tlPxPerSec) || 90, TL_ZOOM_MIN, TL_ZOOM_MAX);
+  _tlPxPerSec = px;
+  const totalSec = totalFrames / FPS;
+  const widthPx = Math.max(240, totalSec * px + 24);
+  const tickStep = _tlRulerStep(px);
+  let ticks = '';
+  for (let f = 0; f <= totalFrames; f += tickStep) {
+    const major = f % FPS === 0;
+    ticks += `<div class="tl-ruler-tick ${major ? 'major' : 'frame'}" style="left:${(f / FPS * px).toFixed(2)}px"><span>${_tlRulerLabel(f)}</span></div>`;
+  }
+  const transLabels = { none: '硬切', fade: '交叉淡化', dissolve: '溶解', fadeblack: '黑场', fadewhite: '白场',
+    wipeleft: '左擦除', slideleft: '左滑', smoothleft: '平滑左', radial: '径向' };
+  let blocks = '';
+  let transBands = '';
+  for (const r of ranges) {
+    const c = r.clip;
+    const info = _tlMeta.get(c.output_path);
+    const left = r.tlStart / FPS * px;
+    const w = Math.max(12, r.durationFrames / FPS * px);
+    const badges = [];
+    if (c.seamless) badges.push('🔗 接力');
+    const relayLegacy = !!c.seamless && Math.max(1, Number(overlapFramesOf(c)) || 39) !== RELAY_OVERLAP_DEFAULT;
+    if (c.seamless && c.overlap_verified && c.anchor_audio_locked && !c.audio_overlap_verified && !relayLegacy) {
+      badges.push('⚠ 音频待确认');
+    }
+    if (c.overlap_trim === 'head') badges.push('裁前重叠');
+    if (c.overlap_trim === 'tail') badges.push('裁后重叠');
+    const tr = c.transition_in && c.transition_in !== 'none' ? transLabels[c.transition_in] || c.transition_in : '';
+    if (tr) badges.push(`过渡:${tr}`);
+    if (r.index > 0 && tr) {
+      const transSec = Math.max(0, Number(c.transition_seconds) || 0);
+      if (transSec > 0) {
+        const bandW = Math.min(w, Math.max(10, transSec * px));
+        transBands += `<div class="tl-transition-band" style="left:${left.toFixed(2)}px;width:${bandW.toFixed(2)}px" title="过渡：${escHtml(tr)} · ${transSec.toFixed(2)}s"><span>${escHtml(tr)}</span></div>`;
+      }
+    }
+    if (c.color_match !== false) badges.push('色调');
+    if (c.audio_detached) badges.push('♪ 已分离音频');
+    if (Array.isArray(c.derived_ops)) {
+      if (c.derived_ops.includes('mirror')) badges.push('⇋ 镜像');
+      if (c.derived_ops.includes('reverse')) badges.push('⏪ 倒放');
+      if (c.derived_ops.includes('freeze')) badges.push('❄ 定格');
+    }
+    const title = c.title || _fileNameOf(c.output_path);
+    const clipWave = info?.has_audio
+      ? `<div class="tl-wave-seg tl-clip-wave" data-tl-wave-clip="${escHtml(c.clip_id)}" data-wave-path="${escHtml(c.output_path)}" data-wave-start="${r.effStart}" data-wave-end="${r.effEnd}" data-wave-width="${w.toFixed(2)}"><span class="tl-wave-note">加载波形…</span></div>`
+      : '';
+    blocks += `<div class="tl-clip${_tlSelectedClipIds.has(c.clip_id) ? ' selected' : ''}" data-tl-clip="${escHtml(c.clip_id)}" style="left:${left.toFixed(2)}px;width:${w.toFixed(2)}px" title="${escHtml(title)} · ${(r.durationFrames / FPS).toFixed(2)}s / ${r.durationFrames} 帧">
+      <img class="tl-clip-thumb" alt="" draggable="false" data-tl-thumb="${escHtml(_tlThumbKey(c.output_path, r.effStart))}" data-thumb-frame="${r.effStart}">
+      ${clipWave}
+      <span class="tl-trim-handle left" data-tl-edge="left" title="拖动裁剪入点"></span>
+      <span class="tl-trim-handle right" data-tl-edge="right" title="拖动裁剪出点"></span>
+      <div class="tl-clip-title">${r.index + 1}. ${escHtml(title)}</div>
+      <div class="tl-clip-meta">${(r.durationFrames / FPS).toFixed(2)}s · ${r.durationFrames}f${badges.length ? ' · ' + escHtml(badges.join(' · ')) : ''}</div>
+    </div>`;
+  }
+  const extraVideoTracks = extraTracks.filter(t => t.kind === 'video');
+  const extraAudioTracks = extraTracks.filter(t => t.kind === 'audio');
+  let extraVideoLabels = '';
+  let extraAudioLabels = '';
+  let extraVideoLanes = '';
+  let extraAudioLanes = '';
+  for (const t of extraVideoTracks) {
+    extraVideoLabels += _tlLaneLabelHtml(t.id, 'tl-extra-label tl-extra-video-label', t.name || '视频轨', '叠加视频', 56, 'video');
+    let clipsHtml = '';
+    for (const c of t.clips) {
+      const info = _tlMeta.get(c.output_path);
+      if (!info || info.error) continue;
+      const r = _timelineClipRange(c, info);
+      if (!r) continue;
+      const startF = Math.max(0, Math.round(Number(c.start_frame) || 0));
+      const left = startF / FPS * px;
+      const w = Math.max(12, r.durationFrames / FPS * px);
+      const title = c.title || _fileNameOf(c.output_path);
+      const sel = !!_tlSelectedExtra && _tlSelectedExtra.trackId === t.id && _tlSelectedExtra.clipId === c.clip_id;
+      const extraWave = info.has_audio
+        ? `<div class="tl-wave-seg tl-extra-wave tl-extra-video-wave" data-wave-path="${escHtml(c.output_path)}" data-wave-start="${r.effStart}" data-wave-end="${r.effEnd}" data-wave-width="${w.toFixed(2)}"><span class="tl-wave-note">加载波形…</span></div>`
+        : '';
+      clipsHtml += `<div class="tl-extra-clip tl-extra-video-clip${sel ? ' selected' : ''}" data-extra-track="${escHtml(t.id)}" data-extra-clip="${escHtml(c.clip_id)}" style="left:${left.toFixed(2)}px;width:${w.toFixed(2)}px" title="${escHtml(title)} · ${(r.durationFrames / FPS).toFixed(2)}s / ${r.durationFrames} 帧">
+        <img class="tl-extra-thumb" alt="" draggable="false" data-tl-thumb="${escHtml(_tlThumbKey(c.output_path, r.effStart))}" data-extra-thumb-path="${escHtml(c.output_path)}" data-extra-thumb-frame="${r.effStart}">
+        ${extraWave}
+        <div class="tl-extra-title">${escHtml(title)}</div>
+        <span class="tl-extra-trim left" data-extra-edge="left" title="拖动裁剪起点"></span>
+        <span class="tl-extra-trim right" data-extra-edge="right" title="拖动裁剪终点"></span>
+      </div>`;
+    }
+    extraVideoLanes += `<div class="tl-extra-track tl-extra-video-track${t.locked ? ' tl-lane-locked' : ''}${t.visible === false ? ' tl-lane-hidden' : ''}${t.muted ? ' tl-lane-muted' : ''}" data-extra-track="${escHtml(t.id)}" data-track-kind="video" style="width:${widthPx.toFixed(2)}px">${clipsHtml}<div class="tl-lane-cursor"></div></div>`;
+  }
+  for (const t of extraAudioTracks) {
+    extraAudioLabels += _tlLaneLabelHtml(t.id, 'tl-extra-label tl-extra-audio-label', t.name || '音频轨', '独立音频', 48, 'audio');
+    let clipsHtml = '';
+    for (const c of t.clips) {
+      const info = _tlMeta.get(c.output_path);
+      if (!info || info.error) continue;
+      const r = _timelineClipRange(c, info);
+      if (!r) continue;
+      const startF = Math.max(0, Math.round(Number(c.start_frame) || 0));
+      const left = startF / FPS * px;
+      const w = Math.max(12, r.durationFrames / FPS * px);
+      const title = c.title || _fileNameOf(c.output_path);
+      const sel = !!_tlSelectedExtra && _tlSelectedExtra.trackId === t.id && _tlSelectedExtra.clipId === c.clip_id;
+      clipsHtml += `<div class="tl-extra-clip tl-extra-audio-clip${sel ? ' selected' : ''}" data-extra-track="${escHtml(t.id)}" data-extra-clip="${escHtml(c.clip_id)}" style="left:${left.toFixed(2)}px;width:${w.toFixed(2)}px" title="${escHtml(title)} · ${(r.durationFrames / FPS).toFixed(2)}s / ${r.durationFrames} 帧">
+        <div class="tl-wave-seg tl-extra-wave" data-wave-path="${escHtml(c.output_path)}" data-wave-start="${r.effStart}" data-wave-end="${r.effEnd}" data-wave-width="${w.toFixed(2)}"><span class="tl-wave-note">加载波形…</span></div>
+        <div class="tl-extra-title">${escHtml(title)}</div>
+        <span class="tl-extra-trim left" data-extra-edge="left" title="拖动裁剪起点"></span>
+        <span class="tl-extra-trim right" data-extra-edge="right" title="拖动裁剪终点"></span>
+      </div>`;
+    }
+    extraAudioLanes += `<div class="tl-extra-track tl-extra-audio-track${t.locked ? ' tl-lane-locked' : ''}${t.visible === false ? ' tl-lane-hidden' : ''}${t.muted ? ' tl-lane-muted' : ''}" data-extra-track="${escHtml(t.id)}" data-track-kind="audio" style="width:${widthPx.toFixed(2)}px">${clipsHtml}<div class="tl-lane-cursor"></div></div>`;
+  }
+  const markers = _tlMarkers();
+  let markerFlags = '';
+  let markerLines = '';
+  for (const mf of markers) {
+    if (mf > totalFrames) continue;
+    const mx = mf / FPS * px;
+    markerFlags += `<div class="tl-ruler-marker" style="left:${mx.toFixed(2)}px" data-marker-frame="${mf}" title="标记点 · 帧 ${mf}（右键删除）">⚑</div>`;
+    markerLines += `<div class="tl-marker-line" style="left:${mx.toFixed(2)}px"></div>`;
+  }
+  const naturalBodyHeight = 142 + extraVideoTracks.length * 56 + extraAudioTracks.length * 48;
+  const savedBodyHeight = Number(st().tl_body_height) || 0;
+  const bodyHeight = clamp(savedBodyHeight > 0 ? savedBodyHeight : Math.min(naturalBodyHeight, 430), 190, naturalBodyHeight);
+  const markerLayerHeight = 104 + extraVideoTracks.length * 56 + extraAudioTracks.length * 48;
+  const v1State = _tlLaneState('v1');
+  wrap.innerHTML = `<div class="tl-toolbar">
+      <div class="tl-toolgroup">
+        <button class="btn small ghost tl-tool-toggle" type="button" aria-pressed="false" title="切换编辑工具：C 裁切 / A 选择">↖ 选择</button>
+        <button class="btn small ghost tl-undo" type="button" title="撤销时间线操作">↶ 撤销</button>
+        <button class="btn small ghost tl-redo" type="button" title="重做时间线操作">↷ 重做</button>
+        <button class="btn small ghost tl-split" type="button" title="在播放头处把当前片段切成两段">✂ 切割</button>
+        <button class="btn small ghost tl-mirror" type="button" title="水平镜像所选视频片段（生成派生文件，不改原文件）">⇋ 镜像</button>
+        <button class="btn small ghost tl-freeze" type="button" title="在播放头插入 3 秒定格画面（不改源文件）">❄ 定格</button>
+        <button class="btn small ghost tl-reverse" type="button" title="倒放所选视频片段（烘焙当前裁剪范围，不改原文件）">⏪ 倒放</button>
+        <button class="btn small ghost tl-marker" type="button" title="在播放头添加/移除标记点">⚑ 标记</button>
+        <button class="btn small ghost tl-detach-audio" type="button" title="把所选 V1 片段的音频分离到独立音频轨；V1 变静音视频，不改原文件">♪ 分离音频</button>
+        <button class="btn small ghost tl-copy" type="button" title="复制所选 V1 片段 (Ctrl+C)">⧉ 复制</button>
+        <button class="btn small ghost tl-cut" type="button" title="剪切所选 V1 片段 (Ctrl+X)">✂ 剪切</button>
+        <button class="btn small ghost tl-paste" type="button" title="粘贴到播放头位置 (Ctrl+V)">📋 粘贴</button>
+        <button class="btn small ghost danger tl-del" type="button" title="删除所选片段（不删除源文件）">🗑 删除</button>
+        <button class="btn small ghost tl-add-vtrack" type="button" title="添加一条叠加视频轨">＋ 视频轨</button>
+        <button class="btn small ghost tl-add-atrack" type="button" title="添加一条独立音频轨">＋ 音频轨</button>
+        <button class="btn small ghost tl-exact-preview" type="button" title="用 FFmpeg 按当前时间线精确合成（包含过渡、叠加视频轨、独立音频轨）后播放；需要等待后台渲染">🎯 精确预览</button>
+      </div>
+      <label class="tl-snap"><input type="checkbox" ${_tlSnap ? 'checked' : ''}> 吸附</label>
+      <div class="tl-zoom">
+        <span class="muted">缩放</span>
+        <button class="btn small ghost tl-zoom-out" type="button" title="时间线缩小">−</button>
+        <input class="tl-zoom-range" type="range" min="${TL_ZOOM_MIN}" max="${TL_ZOOM_MAX}" step="0.1" value="${px}" title="1–1600 px/s：缩小到分钟刻度，放大到逐帧刻度" aria-label="时间线缩放（1–1600 像素每秒）">
+        <button class="btn small ghost tl-zoom-in" type="button" title="时间线放大">＋</button>
+        <button class="btn small ghost tl-zoom-fit" type="button" title="缩放至适应可用宽度">适应</button>
+        <span class="tl-zoom-value">${Number(px.toFixed(2))} px/s</span>
+      </div>
+      <span class="tl-timecode"></span>
+    </div>
+    <div class="tl-main">
+      <div class="tl-preview-row">
+      <div class="tl-preview-col">
+        <div class="tl-preview-stage" title="点击放大预览；拖动右下角可调整窗口大小">
+          <video class="tl-prev" playsinline preload="auto"></video>
+          <video class="tl-prev-buffer" playsinline preload="auto" aria-hidden="true"></video>
+          <div class="tl-pip-layer" hidden>
+            <div class="tl-pip-item" title="拖动移动画中画；拖四角等比缩放（可在右侧解除比例锁定）">
+              <video class="tl-pip-edit" muted playsinline preload="auto"></video>
+              <canvas class="tl-pip-canvas" hidden></canvas>
+              <span class="tl-pip-tag">画中画</span>
+              <span class="tl-pip-handle tl-pip-nw" data-pip-handle="nw" title="等比/自由缩放"></span>
+              <span class="tl-pip-handle tl-pip-ne" data-pip-handle="ne" title="等比/自由缩放"></span>
+              <span class="tl-pip-handle tl-pip-sw" data-pip-handle="sw" title="等比/自由缩放"></span>
+              <span class="tl-pip-handle tl-pip-se" data-pip-handle="se" title="等比/自由缩放"></span>
+            </div>
+          </div>
+          <div class="tl-preview-audio-pool" hidden></div>
+          <div class="tl-prev-empty">拖动播放头或点击片段预览</div>
+          <button class="btn small ghost tl-preview-expand" type="button" title="放大预览">⛶ 放大预览</button>
+          <span class="tl-preview-resize" title="拖动调整预览窗口大小；双击恢复默认" aria-hidden="true"></span>
+        </div>
+        <div class="tl-preview-foot">
+          <button class="btn small ghost tl-play" type="button">▶ 预览</button>
+          <button class="btn small ghost tl-prev-frame" type="button" title="后退一帧">◀ 上一帧</button>
+          <button class="btn small ghost tl-next-frame" type="button" title="前进一帧">下一帧 ▶</button>
+          <span class="muted tl-prev-label"></span>
+        </div>
+        <button class="tl-preview-close" type="button" title="关闭放大预览（Esc）" aria-label="关闭放大预览">✕</button>
+      </div>
+      <aside class="tl-clip-info tl-clip-info-tabbed" aria-live="polite">
+        <div class="tl-adj-tabs" role="tablist" aria-label="片段调节">
+          ${TL_ADJ_TABS.map(([id, label]) => `<button class="tl-adj-tab${_tlInspectorTab === id ? ' on' : ''}" type="button" role="tab" aria-selected="${_tlInspectorTab === id ? 'true' : 'false'}" data-adj-tab="${id}">${label}</button>`).join('')}
+        </div>
+        <div class="tl-info-pane"${_tlInspectorTab !== 'info' ? ' hidden' : ''}><div class="tl-info-empty">点击时间线上的视频或音频片段，这里会显示文件路径、分辨率、帧率、裁剪后时长以及可检测到的 AI 生成参数。</div></div>
+        <div class="tl-adjust-pane"${_tlInspectorTab === 'info' ? ' hidden' : ''}></div>
+      </aside>
+      </div>
+      <div class="tl-timeline-col">
+        <div class="tl-body" style="height:${bodyHeight}px">
+          <div class="tl-labels">
+            <div class="tl-ruler-spacer"></div>
+            ${_tlLaneLabelHtml('v1', 'tl-v1-label', 'V1', '主视频', 0, 'video')}
+            ${extraVideoLabels}
+            ${extraAudioLabels}
+          </div>
+          <div class="tl-scroll">
+            <div class="tl-ruler" style="width:${widthPx.toFixed(2)}px">${ticks}${markerFlags}<div class="tl-ruler-cursor"></div></div>
+            <div class="tl-track${v1State.locked ? ' tl-lane-locked' : ''}${v1State.visible === false ? ' tl-lane-hidden' : ''}${v1State.muted ? ' tl-lane-muted' : ''}" style="width:${widthPx.toFixed(2)}px">
+              ${blocks}
+              ${transBands}
+              <div class="tl-drop-line" hidden></div>
+              <div class="tl-playhead"><span class="tl-playhead-frame" data-align="left"></span><span class="tl-playhead-grip" title="拖动播放头"></span></div>
+            </div>
+            ${extraVideoLanes}
+            ${extraAudioLanes}
+            <div class="tl-marker-layer" style="width:${widthPx.toFixed(2)}px;height:${markerLayerHeight}px">${markerLines}</div>
+          </div>
+        </div>
+        <div class="tl-body-resize" title="拖动调整时间线高度；轨道多时可在此框内纵向滚动" aria-label="拖动调整时间线高度"></div>
+        <div class="tl-hint muted">主轨为无空隙磁性顺序；拖拽片段重排、拖左右边缘裁剪、点标尺移动播放头、按帧切割。按 C 切换到裁切模式，在片段上点击即可在该位置切成两段；按 A 返回选择/拖动模式。按住 Ctrl 点击片段可逐个加选/取消。轨道左侧的 ＋ 导入素材，🔒/👁/🔊 控制锁定、显示和静音，额外轨的 ✕ 删除轨道（可撤销，不删源文件）。可把 V1 片段拖到叠加视频轨，或把叠加视频片段拖回 V1。有声音的视频片段内会显示波形；选中片段后右侧显示路径/分辨率/帧率/裁剪后时长和 AI 生成参数，点「分离音频」可把声音拆到独立音频轨。叠加视频片段选中后可在预览中拖动、四角缩放，并设置比例锁定/裁切填满。实时预览显示 V1 和当前选中的画中画；全部轨道、过渡与音频以精确预览/合并为准。</div>
+      </div>
+    </div>
+    <div class="tl-inspector">
+      <div class="tl-insp-head">
+        <div class="tl-insp-headrow">
+          <span class="tl-insp-kicker">所选片段</span>
+          <button class="btn small ghost tl-select-all" type="button" title="全选所有片段；全部选中时变为取消全选。按住 Ctrl 可逐个点选">全选</button>
+        </div>
+        <b class="tl-insp-name"></b>
+      </div>
+      <div class="tl-insp-fields">
+        <label class="tl-insp-field"><span>入点(s)</span><input class="tl-insp-start" type="number" step="0.1" min="0"></label>
+        <label class="tl-insp-field"><span>出点(s)</span><input class="tl-insp-end" type="number" step="0.1" min="0" placeholder="结尾"></label>
+        <label class="tl-insp-field"><span class="tl-insp-overlap-label">重叠帧处理（39帧）</span><select class="tl-insp-overlap"></select></label>
+        <label class="tl-insp-check"><input class="tl-insp-color" type="checkbox"><span class="tl-insp-color-label">自动匹配上一段结尾色调（最后 39 帧）</span></label>
+      </div>
+    </div>`;
+  {
+    const mainLayout = wrap.querySelector('.tl-main');
+    const toolbarEl = wrap.querySelector('.tl-toolbar');
+    const timelineColEl = wrap.querySelector('.tl-timeline-col');
+    if (mainLayout && toolbarEl && timelineColEl && timelineColEl.parentElement === mainLayout) {
+      mainLayout.insertBefore(toolbarEl, timelineColEl);
+    }
+  }
+  const undoBtn = wrap.querySelector('.tl-undo');
+  const redoBtn = wrap.querySelector('.tl-redo');
+  const splitBtn = wrap.querySelector('.tl-split');
+  const delBtn = wrap.querySelector('.tl-del');
+  const snapCb = wrap.querySelector('.tl-snap input');
+  const zoomRange = wrap.querySelector('.tl-zoom-range');
+  const timecodeEl = wrap.querySelector('.tl-timecode');
+  const scrollEl = wrap.querySelector('.tl-scroll');
+  const ruler = wrap.querySelector('.tl-ruler');
+  const track = wrap.querySelector('.tl-track');
+  const playhead = wrap.querySelector('.tl-playhead');
+  const playheadFrameEl = wrap.querySelector('.tl-playhead-frame');
+  const rulerCursor = wrap.querySelector('.tl-ruler-cursor');
+  const addVTrackBtn = wrap.querySelector('.tl-add-vtrack');
+  const addATrackBtn = wrap.querySelector('.tl-add-atrack');
+  const exactPreviewBtn = wrap.querySelector('.tl-exact-preview');
+  const mirrorBtn = wrap.querySelector('.tl-mirror');
+  const freezeBtn = wrap.querySelector('.tl-freeze');
+  const reverseBtn = wrap.querySelector('.tl-reverse');
+  const markerBtn = wrap.querySelector('.tl-marker');
+  const detachAudioBtn = wrap.querySelector('.tl-detach-audio');
+  const copyBtn = wrap.querySelector('.tl-copy');
+  const cutBtn = wrap.querySelector('.tl-cut');
+  const pasteBtn = wrap.querySelector('.tl-paste');
+  const infoPanel = wrap.querySelector('.tl-clip-info');
+  const infoBody = wrap.querySelector('.tl-info-pane');
+  const adjustPane = wrap.querySelector('.tl-adjust-pane');
+  const adjTabs = [...wrap.querySelectorAll('.tl-adj-tab')];
+  const bodyEl = wrap.querySelector('.tl-body');
+  const bodyResize = wrap.querySelector('.tl-body-resize');
+  const previewRow = wrap.querySelector('.tl-preview-row');
+  const dropLine = wrap.querySelector('.tl-drop-line');
+  const previewCol = wrap.querySelector('.tl-preview-col');
+  const previewStage = wrap.querySelector('.tl-preview-stage');
+  let video = wrap.querySelector('.tl-prev');
+  let spareVideo = wrap.querySelector('.tl-prev-buffer');
+  const prevEmpty = wrap.querySelector('.tl-prev-empty');
+  const prevLabel = wrap.querySelector('.tl-prev-label');
+  const playBtn = wrap.querySelector('.tl-play');
+  const prevFrameBtn = wrap.querySelector('.tl-prev-frame');
+  const nextFrameBtn = wrap.querySelector('.tl-next-frame');
+  const previewExpandBtn = wrap.querySelector('.tl-preview-expand');
+  const previewResize = wrap.querySelector('.tl-preview-resize');
+  const previewCloseBtn = wrap.querySelector('.tl-preview-close');
+  const pipLayer = wrap.querySelector('.tl-pip-layer');
+  const pipItem = wrap.querySelector('.tl-pip-item');
+  const pipVideo = wrap.querySelector('.tl-pip-edit');
+  const pipCanvas = wrap.querySelector('.tl-pip-canvas');
+  const previewAudioPool = wrap.querySelector('.tl-preview-audio-pool');
+  const inspName = wrap.querySelector('.tl-insp-name');
+  const inspStart = wrap.querySelector('.tl-insp-start');
+  const inspEnd = wrap.querySelector('.tl-insp-end');
+  const inspOverlap = wrap.querySelector('.tl-insp-overlap');
+  const inspOverlapLabel = wrap.querySelector('.tl-insp-overlap-label');
+  const inspColor = wrap.querySelector('.tl-insp-color');
+  const inspColorLabel = wrap.querySelector('.tl-insp-color-label');
+  const selectAllBtn = wrap.querySelector('.tl-select-all');
+  const toolBtn = wrap.querySelector('.tl-tool-toggle');
+  let previewClipId = null;
+  let previewToken = 0;
+  let preloadToken = 0;
+  let deriveBusy = false;
+  let previewAudios = [];
+  let preloadReadyClipId = '';
+  let preloadReadyPath = '';
+  let blockDrag = null;
+  let trimDrag = null;
+  let playheadDrag = null;
+  let adjustTimer = null;
+  let adjustBusy = false;
+  let adjustAgain = false;
+  let adjustUndoSnapshot = null;
+
+  track.querySelectorAll('.tl-clip-thumb').forEach(img => {
+    const block = img.closest('.tl-clip');
+    const r = ranges.find(x => x.clip.clip_id === block?.dataset.tlClip);
+    if (!r) return;
+    const key = _tlThumbKey(r.clip.output_path, r.effStart);
+    img.dataset.tlThumb = key;
+    _queueTimelineThumb(r.clip.output_path, r.effStart).then(url => {
+      if (url && img.dataset.tlThumb === key) img.src = url;
+    }).catch(() => { /* keep the gradient placeholder */ });
+  });
+  wrap.querySelectorAll('.tl-extra-thumb').forEach(img => {
+    const key = img.dataset.tlThumb;
+    const path = img.dataset.extraThumbPath;
+    if (!key || !path) return;
+    _queueTimelineThumb(path, Number(img.dataset.extraThumbFrame) || 0).then(url => {
+      if (url && img.dataset.tlThumb === key) img.src = url;
+    }).catch(() => { /* keep the gradient placeholder */ });
+  });
+
+  const savedPreview = st().tl_preview_size;
+  if (savedPreview && Number.isFinite(Number(savedPreview.w))) {
+    previewCol.style.width = `${Math.max(320, Number(savedPreview.w))}px`;
+  }
+  if (savedPreview && Number.isFinite(Number(savedPreview.h))) {
+    previewStage.style.height = `${Math.max(180, Math.min(Number(savedPreview.h), Math.max(180, window.innerHeight * 0.85)))}px`;
+  }
+
+  previewResize.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || previewCol.classList.contains('enlarged')) return;
+    e.preventDefault(); e.stopPropagation();
+    const rect = previewStage.getBoundingClientRect();
+    const mainRect = previewCol.parentElement.getBoundingClientRect();
+    const startX = e.clientX, startY = e.clientY;
+    const startW = rect.width, startH = rect.height;
+    const minW = Math.min(320, mainRect.width);
+    const maxW = Math.max(minW, mainRect.width - 274);
+    const minH = 180;
+    const maxH = Math.max(180, Math.min(1000, window.innerHeight * 0.85));
+    let curW = startW, curH = startH, moved = false;
+    const move = (ev) => {
+      ev.preventDefault();
+      const dx = ev.clientX - startX, dy = ev.clientY - startY;
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+      moved = true;
+      curW = clamp(startW + dx, minW, maxW);
+      curH = clamp(startH + dy, minH, maxH);
+      previewCol.style.width = `${Math.round(curW)}px`;
+      previewStage.style.height = `${Math.round(curH)}px`;
+      _layoutPipLayer();
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      if (moved) {
+        st().tl_preview_size = { w: Math.round(curW), h: Math.round(curH) };
+        saveProject({ settings: st() });
+      }
+    };
+    window.addEventListener('pointermove', move, { passive: false });
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  });
+  previewResize.addEventListener('click', (e) => e.stopPropagation());
+  previewResize.addEventListener('dblclick', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    delete st().tl_preview_size;
+    previewCol.style.width = '';
+    previewStage.style.height = '';
+    saveProject({ settings: st() });
+    _layoutPipLayer();
+  });
+
+  let enlargedKeyHandler = null;
+  let previewGhost = null;
+  function closeEnlargedPreview() {
+    if (!previewCol.classList.contains('enlarged')) {
+      if (_tlPreviewCleanup === closeEnlargedPreview) _tlPreviewCleanup = null;
+      return;
+    }
+    previewCol.classList.remove('enlarged');
+    document.body.classList.remove('tl-preview-open');
+    if (enlargedKeyHandler) {
+      document.removeEventListener('keydown', enlargedKeyHandler, true);
+      enlargedKeyHandler = null;
+    }
+    if (previewGhost) {
+      previewGhost.remove();
+      previewGhost = null;
+    }
+    _layoutPipLayer();
+    if (_tlPreviewCleanup === closeEnlargedPreview) _tlPreviewCleanup = null;
+    try { if (previewExpandBtn.isConnected) previewExpandBtn.focus({ preventScroll: true }); } catch { /* */ }
+  }
+  function openEnlargedPreview() {
+    if (previewCol.classList.contains('enlarged')) return;
+    if (!previewClipId) {
+      toast('先把播放头移动到有视频的片段，再点击放大预览', 'warn', 3600);
+      return;
+    }
+    const rect = previewCol.getBoundingClientRect();
+    previewGhost = el('<div class="tl-preview-ghost" aria-hidden="true"></div>');
+    previewGhost.style.height = `${Math.max(0, rect.height)}px`;
+    previewCol.before(previewGhost);
+    previewCol.classList.add('enlarged');
+    document.body.classList.add('tl-preview-open');
+    _layoutPipLayer();
+    setTimeout(_layoutPipLayer, 0);
+    enlargedKeyHandler = (ev) => {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeEnlargedPreview();
+    };
+    document.addEventListener('keydown', enlargedKeyHandler, true);
+    _tlPreviewCleanup = closeEnlargedPreview;
+    try { playBtn.focus({ preventScroll: true }); } catch { /* */ }
+  }
+  previewCloseBtn.onclick = (e) => { e.stopPropagation(); closeEnlargedPreview(); };
+  previewExpandBtn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openEnlargedPreview(); };
+  previewStage.addEventListener('click', (e) => {
+    if (previewCol.classList.contains('enlarged')) return;
+    if (e.target.closest('.tl-preview-resize')) return;
+    if (e.target.closest('.tl-pip-layer')) return;
+    openEnlargedPreview();
+  });
+  previewCol.addEventListener('click', (e) => {
+    if (e.target === previewCol && previewCol.classList.contains('enlarged')) closeEnlargedPreview();
+  });
+  pipItem.addEventListener('pointerdown', (e) => {
+    const handle = e.target.closest('.tl-pip-handle')?.dataset.pipHandle || '';
+    const sel = _tlPipSelection();
+    if (!sel) return;
+    e.preventDefault(); e.stopPropagation();
+    if (sel.tr.locked) { toast(`轨道 ${sel.tr.name || ''} 已锁定，请先解锁再调整画中画`, 'warn', 3600); return; }
+    const c = sel.c;
+    const had = Object.prototype.hasOwnProperty.call(c, 'transform');
+    const orig = _tlNormTransform(c);
+    const origRaw = had ? JSON.parse(JSON.stringify(c.transform)) : null;
+    const layerRect = pipLayer.getBoundingClientRect();
+    if (layerRect.width < 2 || layerRect.height < 2) return;
+    const startX = e.clientX, startY = e.clientY;
+    let cur = { ...orig };
+    let changed = false;
+    const move = (ev) => {
+      ev.preventDefault();
+      if (!handle) {
+        cur.x = clamp(orig.x + (ev.clientX - startX) / layerRect.width, 0, 1);
+        cur.y = clamp(orig.y + (ev.clientY - startY) / layerRect.height, 0, 1);
+      } else {
+        const px = clamp((ev.clientX - layerRect.left) / layerRect.width, 0, 1);
+        const py = clamp((ev.clientY - layerRect.top) / layerRect.height, 0, 1);
+        const left = orig.x - orig.w / 2, right = orig.x + orig.w / 2;
+        const top = orig.y - orig.h / 2, bottom = orig.y + orig.h / 2;
+        let nw, nh, ax, ay;
+        if (handle === 'nw') { ax = right; ay = bottom; nw = ax - px; nh = ay - py; }
+        else if (handle === 'ne') { ax = left; ay = bottom; nw = px - ax; nh = ay - py; }
+        else if (handle === 'sw') { ax = right; ay = top; nw = ax - px; nh = py - ay; }
+        else { ax = left; ay = top; nw = px - ax; nh = py - ay; }
+        nw = clamp(nw, 0.05, 1.8);
+        nh = clamp(nh, 0.05, 1.8);
+        if (orig.lock) {
+          const scale = Math.max(nw / orig.w, nh / orig.h);
+          const sc = clamp(scale, 0.05 / Math.min(orig.w, orig.h), 1.8 / Math.max(orig.w, orig.h));
+          nw = orig.w * sc;
+          nh = orig.h * sc;
+        }
+        let cx, cy;
+        if (handle === 'nw') { cx = ax - nw / 2; cy = ay - nh / 2; }
+        else if (handle === 'ne') { cx = ax + nw / 2; cy = ay - nh / 2; }
+        else if (handle === 'sw') { cx = ax + nw / 2; cy = ay + nh / 2; }
+        else { cx = ax + nw / 2; cy = ay + nh / 2; }
+        cur.w = nw; cur.h = nh;
+        cur.x = clamp(cx, 0, 1);
+        cur.y = clamp(cy, 0, 1);
+      }
+      if (Math.abs(cur.x - orig.x) > 1e-5 || Math.abs(cur.y - orig.y) > 1e-5
+          || Math.abs(cur.w - orig.w) > 1e-5 || Math.abs(cur.h - orig.h) > 1e-5) changed = true;
+      _applyPipDom(cur);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      if (!changed) return;
+      if (had) c.transform = origRaw; else delete c.transform;
+      _tlPushUndo(order);
+      c.transform = { ...cur, lock: orig.lock, fit: orig.fit };
+      saveProject({ settings: st() });
+      refreshClipInfo();
+    };
+    window.addEventListener('pointermove', move, { passive: false });
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  });
+
+  function selectedRanges() {
+    return ranges.filter(r => _tlSelectedClipIds.has(r.clip.clip_id));
+  }
+  function _tlSetOverlayTransform(c, mutate) {
+    const had = Object.prototype.hasOwnProperty.call(c, 'transform');
+    const orig = had ? JSON.parse(JSON.stringify(c.transform)) : null;
+    const t = _tlNormTransform(c);
+    mutate(t);
+    if (had) c.transform = orig; else delete c.transform;
+    _tlPushUndo(order);
+    c.transform = t;
+    saveProject({ settings: st() });
+    if (holder && holder.isConnected) renderClips(holder, true);
+  }
+  const infoRow = (label, value) => `<div class="tl-info-row"><b>${escHtml(label)}</b><span>${escHtml(value === null || value === undefined || value === '' ? '—' : String(value))}</span></div>`;
+  const specPick = (spec, paths) => {
+    for (const path of paths) {
+      let v = spec;
+      for (const part of path.split('.')) {
+        if (v === null || v === undefined) { v = undefined; break; }
+        v = v[part];
+      }
+      if (v !== undefined && v !== null && v !== '') return v;
+    }
+    return '';
+  };
+  const specFmt = (v) => {
+    if (v === null || v === undefined || v === '') return '';
+    if (Array.isArray(v)) return v.map(x => (x && typeof x === 'object') ? JSON.stringify(x) : String(x)).join('；');
+    if (typeof v === 'object') return JSON.stringify(v);
+    return String(v);
+  };
+  function _tlSpecInfoHtml(spec) {
+    const prompt = specFmt(specPick(spec, ['prompt', 'text', 'input.prompt', 'params.prompt', 'request.prompt', 'recipe.prompt']));
+    const neg = specFmt(specPick(spec, ['prompt_neg', 'negative_prompt', 'negative', 'params.prompt_neg', 'recipe.prompt_neg']));
+    const model = specFmt(specPick(spec, ['model', 'model_path', 'checkpoint_path', 'params.model', 'params.checkpoint_path', 'recipe.model', 'config.model']));
+    const lora = specFmt(specPick(spec, ['loras', 'lora', 'adapters', 'params.loras', 'recipe.loras']));
+    const sampler = specFmt(specPick(spec, ['sampler', 'params.sampler', 'recipe.sampler']));
+    const scheduler = specFmt(specPick(spec, ['scheduler_preset', 'scheduler', 'params.scheduler_preset', 'params.scheduler', 'recipe.scheduler']));
+    const steps = specFmt(specPick(spec, ['steps', 'params.steps', 'recipe.steps']));
+    const knotsRaw = specPick(spec, ['knots', 'sigmas', 'params.knots', 'params.sigmas', 'recipe.knots', 'recipe.sigmas']);
+    const knots = specFmt(knotsRaw);
+    const seed = specFmt(specPick(spec, ['seed', 'params.seed']));
+    const size = specFmt(specPick(spec, ['size', 'params.size']));
+    const frames = specFmt(specPick(spec, ['frames', 'params.frames']));
+    const duration = specFmt(specPick(spec, ['duration', 'params.duration', 'recipe.duration']));
+    const rows = [];
+    if (model) rows.push(['模型', model]);
+    if (lora) rows.push(['LoRA', lora]);
+    if (sampler) rows.push(['采样器', sampler]);
+    if (scheduler) rows.push(['调度器', scheduler]);
+    if (steps) rows.push(['步数', steps]);
+    if (knots) {
+      const values = Array.isArray(knotsRaw) ? knotsRaw : String(knots).split(',').filter(x => x.trim() !== '');
+      rows.push(['sigmas', `${knots}（共 ${values.length} 个值）`]);
+    }
+    if (seed) rows.push(['Seed', seed]);
+    if (size) rows.push(['分辨率', size]);
+    if (frames) rows.push(['帧数', frames]);
+    if (duration) rows.push(['视频时长', duration]);
+    if (!rows.length && !prompt && !neg) {
+      return `<div class="tl-info-section"><div class="tl-info-section-title">AI 生成参数</div>
+        <div class="muted">检测到 Tela 元数据，但未识别出常见参数；可展开下方完整 JSON 查看。</div>
+        <details><summary>完整元数据 JSON</summary><pre class="tl-info-prompt">${escHtml(JSON.stringify(spec, null, 2))}</pre></details></div>`;
+    }
+    let html = `<div class="tl-info-section"><div class="tl-info-section-title">AI 生成参数（Tela 元数据）</div>${rows.map(([k, v]) => infoRow(k, v)).join('')}`;
+    if (prompt) html += `<div class="tl-info-row"><b>提示词</b><span></span></div><pre class="tl-info-prompt">${escHtml(prompt)}</pre>`;
+    if (neg) html += `<div class="tl-info-row"><b>负面提示词</b><span></span></div><pre class="tl-info-prompt">${escHtml(neg)}</pre>`;
+    html += `<details><summary>完整元数据 JSON</summary><pre class="tl-info-prompt">${escHtml(JSON.stringify(spec, null, 2))}</pre></details></div>`;
+    return html;
+  }
+  function _tlJobInfoHtml(job, info) {
+    const p = job.params || {};
+    const gm = p.generation_meta || {};
+    if (job.type !== 'render') {
+      return `<div class="tl-info-section"><div class="tl-info-section-title">AI 生成参数</div>
+        ${infoRow('任务类型', _workKindLabel({ title: job.title || '', name: '' }, job))}
+        <div class="muted">${job.type === 'merge' ? '这是剪辑/合并结果，没有单条视频的模型、采样器和提示词；完整剪辑参数可点「查看完整参数」。' : '该任务类型没有单条视频的生成参数。'}</div></div>`;
+    }
+    const model = p.checkpoint_path ? _fileNameOf(p.checkpoint_path) : '未记录';
+    const loras = [];
+    if (gm.accel_lora?.path) loras.push(`${_fileNameOf(gm.accel_lora.path)} × ${gm.accel_lora.strength ?? 1}（${gm.accel_lora.mode || 'branch'}）`);
+    if (Array.isArray(gm.other_loras)) {
+      for (const l of gm.other_loras) if (l?.path) loras.push(`${_fileNameOf(l.path)} × ${l.strength ?? 1}（${l.mode || 'branch'}）`);
+    }
+    const sampler = p.sampler ?? '未记录';
+    const preset = gm.scheduler_preset || (p.knots ? _inferKnotsPreset(p.knots, p.steps, gm.scheduler) : '');
+    const scheduler = preset ? _schedPresetLabel(preset) : (gm.scheduler || p.shift || '未记录');
+    const shift = gm.scheduler ? (SCHED_OPTS.find(o => o.v === gm.scheduler)?.t || gm.scheduler) : '';
+    const steps = p.steps ?? gm.steps ?? '未记录';
+    const sig = p.knots || '';
+    const sigmaCount = sig ? String(sig).split(',').filter(x => x.trim() !== '').length : 0;
+    const duration = info?.duration ? `${Number(info.duration).toFixed(3)} 秒（${info.frames ?? '—'} 帧）` : '未记录';
+    const elapsed = durTextLocal(job) || '未记录';
+    const prompt = p.prompt || (Array.isArray(p.shots) ? `多镜头任务，共 ${p.shots.length} 镜（逐镜参数见完整任务）` : '');
+    const rows = [
+      ['模型', model],
+      ['LoRA', loras.length ? loras.join('；') : '未使用'],
+      ['采样器', sampler],
+      ['调度器', scheduler + (shift && preset ? ` / Shift ${shift}` : '')],
+      ['步数', steps],
+      ['sigmas', sig ? `${sig}（共 ${sigmaCount} 个值）` : '未记录'],
+      ['视频时长', duration],
+      ['生成耗时', elapsed],
+      ['Seed', (Number(job.seed_used) > 0 ? job.seed_used : (p.seed ?? '未记录'))],
+      ['分辨率', p.size || '未记录'],
+      ['任务 ID', job.id],
+    ];
+    let html = `<div class="tl-info-section"><div class="tl-info-section-title">AI 生成参数</div>${rows.map(([k, v]) => infoRow(k, v)).join('')}`;
+    if (prompt) html += `<div class="tl-info-row"><b>提示词</b><span></span></div><pre class="tl-info-prompt">${escHtml(prompt)}</pre>`;
+    if (p.prompt_neg) html += `<div class="tl-info-row"><b>负面提示词</b><span></span></div><pre class="tl-info-prompt">${escHtml(p.prompt_neg)}</pre>`;
+    html += '</div>';
+    return html;
+  }
+  let infoSerial = 0;
+  let infoSelKey = '';
+  function refreshClipInfo() {
+    if (!infoBody) return;
+    const picked = selectedRanges();
+    let clip = null, track = null, isExtra = false, range = null;
+    if (!picked.length && _tlSelectedExtra) {
+      track = extraTracks.find(t => t.id === _tlSelectedExtra.trackId) || null;
+      clip = track?.clips.find(c => c.clip_id === _tlSelectedExtra.clipId) || null;
+      isExtra = !!clip;
+    } else if (picked.length === 1 && !_tlSelectedExtra) {
+      clip = picked[0].clip;
+      range = picked[0];
+    }
+    const selKey = clip ? (isExtra ? `x:${track?.id}:${clip.clip_id}` : `v1:${clip.clip_id}`)
+      : (picked.length > 1 ? `multi:${picked.map(r => r.clip.clip_id).join(',')}` : '');
+    if (selKey !== infoSelKey) {
+      infoSelKey = selKey;
+      infoBody.scrollTop = 0;
+    }
+    const serial = ++infoSerial;
+    if (!clip) {
+      if (picked.length > 1) {
+        const total = picked.reduce((s, r) => s + r.durationFrames, 0);
+        infoBody.innerHTML = `<div class="tl-info-head"><span>片段信息</span><span class="muted">已选 ${picked.length} 个</span></div>
+          ${infoRow('类型', 'V1 主轨多选')}
+          ${infoRow('合计片段时长', `${(total / FPS).toFixed(2)} s / ${total} 帧`)}
+          <div class="tl-info-empty">点击单个片段可查看文件路径、分辨率、帧率和 AI 生成参数。</div>`;
+      } else {
+        infoBody.innerHTML = '<div class="tl-info-empty">点击时间线上的视频或音频片段，这里会显示文件路径、分辨率、帧率、裁剪后时长以及可检测到的 AI 生成参数。</div>';
+      }
+      return;
+    }
+    const info = _tlMeta.get(clip.output_path) || null;
+    if (isExtra && info) range = _timelineClipRange(clip, info);
+    const isAudio = isExtra && track?.kind === 'audio';
+    const typeLabel = isExtra
+      ? `${track?.name || (isAudio ? '音频轨' : '视频轨')} · ${isAudio ? '独立音频' : '叠加视频'}`
+      : 'V1 主视频轨';
+    const srcDur = Number(info?.duration) || 0;
+    const trimDur = range ? range.durationFrames / FPS : 0;
+    const rows = [
+      infoRow('轨道', typeLabel),
+      infoRow('文件名', clip.title || _fileNameOf(clip.output_path)),
+      infoRow('分辨率', info && info.width && info.height ? `${info.width}×${info.height}` : (isAudio ? '音频（无画面）' : '—')),
+      infoRow('帧率', info?.fps ? `${(Number(info.fps) || 0).toFixed(2).replace(/\.00$/, '')} fps` : '—'),
+      infoRow('音频', clip.audio_detached ? '已分离到独立音频轨（当前 V1 为静音视频）' : (info?.has_audio ? '有音频' : '无音频')),
+      infoRow('源文件时长', srcDur > 0 ? `${srcDur.toFixed(3)} 秒` : '—'),
+      infoRow('片段时长（裁剪后）', range ? `${trimDur.toFixed(2)} 秒 / ${range.durationFrames} 帧` : '—'),
+    ];
+    if (range) rows.push(infoRow('源文件入点 / 出点', `${(range.effStart / FPS).toFixed(2)}s / ${(range.effEnd / FPS).toFixed(2)}s（${range.effStart}–${range.effEnd} 帧）`));
+    if (isExtra) rows.push(infoRow('时间线起点', `第 ${Math.max(0, Math.round(Number(clip.start_frame) || 0))} 帧（${(Math.max(0, Math.round(Number(clip.start_frame) || 0)) / FPS).toFixed(2)}s）`));
+    if (clip.source_path && clip.source_path !== clip.output_path) rows.push(infoRow('原文件路径', clip.source_path), infoRow('当前派生文件', clip.output_path));
+    const job = _tlClipJob(clip);
+    let aiHtml = '';
+    if (job) {
+      aiHtml = _tlJobInfoHtml(job, info);
+    } else if (isAudio) {
+      aiHtml = `<div class="tl-info-section"><div class="tl-info-section-title">AI 生成参数</div><div class="muted">音频片段：没有视频生成参数。</div></div>`;
+    } else {
+      const metaPath = clip.source_path || clip.output_path;
+      const eligible = metaPath && /\.mp4$/i.test(metaPath) && !/__still_/i.test(metaPath);
+      if (eligible) {
+        if (_tlTelaSpecChecked(metaPath)) {
+          const spec = _tlTelaSpecResult.get(metaPath) || null;
+          aiHtml = spec
+            ? _tlSpecInfoHtml(spec)
+            : `<div class="tl-info-section"><div class="tl-info-section-title">AI 生成参数</div><div class="muted">未检测到 AI 生成参数：没有找到生成任务记录，文件也不带可读取的 Tela 元数据。</div></div>`;
+        } else {
+          aiHtml = `<div class="tl-info-section"><div class="tl-info-section-title">AI 生成参数</div><div class="tl-info-loading">正在检测 Tela 元数据…</div></div>`;
+          _tlFetchTelaSpec(metaPath).then(() => {
+            if (serial === infoSerial && infoBody.isConnected) refreshClipInfo();
+          });
+        }
+      } else {
+        aiHtml = `<div class="tl-info-section"><div class="tl-info-section-title">AI 生成参数</div><div class="muted">未检测到 AI 生成参数。</div></div>`;
+      }
+    }
+    let pipHtml = '';
+    if (isExtra && track?.kind === 'video') {
+      const pt = _tlNormTransform(clip);
+      pipHtml = `<div class="tl-info-section"><div class="tl-info-section-title">画中画变换</div>
+        ${infoRow('中心位置', `${(pt.x * 100).toFixed(1)}% / ${(pt.y * 100).toFixed(1)}%`)}
+        ${infoRow('尺寸', `${(pt.w * 100).toFixed(1)}% × ${(pt.h * 100).toFixed(1)}%`)}
+        ${infoRow('比例锁定', pt.lock ? '已锁定（四角等比缩放）' : '已解除（四角自由缩放）')}
+        <label class="tl-info-row"><b>填充</b><select class="tl-pip-fit">
+          <option value="contain">完整显示（等比）</option>
+          <option value="cover">裁切填满（等比裁切）</option>
+          <option value="fill">拉伸填满（自由）</option>
+        </select></label>
+        <div class="tl-info-actions">
+          <button class="btn small ghost" type="button" data-info-action="pip-lock">${pt.lock ? '解除比例锁定' : '锁定比例'}</button>
+          <button class="btn small ghost" type="button" data-info-action="pip-reset">重置画中画</button>
+        </div>
+        <div class="muted">在预览画面直接拖动画中画可移动，拖四角缩放；裁切填满会按新框比例裁切画面。</div>
+      </div>`;
+    }
+    const actions = [
+      `<button class="btn small ghost" type="button" data-info-action="copy-path">复制文件路径</button>`,
+      `<button class="btn small ghost" type="button" data-info-action="open-folder">打开所在文件夹</button>`,
+    ];
+    if (job) actions.push(`<button class="btn small ghost" type="button" data-info-action="fullparams">查看完整参数</button>`);
+    if (!isExtra && info?.has_audio && !clip.audio_detached) {
+      actions.push(`<button class="btn small ghost" type="button" data-info-action="detach-audio">分离音频</button>`);
+    }
+    infoBody.innerHTML = `<div class="tl-info-head"><span>片段信息</span><span class="muted">${escHtml(typeLabel)}</span></div>
+      ${rows.join('')}
+      <div class="tl-info-section"><div class="tl-info-section-title">文件路径</div><div class="tl-info-path">${escHtml(clip.output_path || '')}</div></div>
+      ${pipHtml}
+      ${aiHtml}
+      <div class="tl-info-actions">${actions.join('')}</div>`;
+    const pipFit = infoBody.querySelector('.tl-pip-fit');
+    if (pipFit) {
+      pipFit.value = _tlNormTransform(clip).fit;
+      pipFit.onchange = () => _tlSetOverlayTransform(clip, t => { t.fit = pipFit.value; });
+    }
+    infoBody.querySelectorAll('[data-info-action]').forEach(btn => {
+      btn.onclick = async () => {
+        const action = btn.dataset.infoAction;
+        if (action === 'copy-path') {
+          const ok = await _copyPlainText(clip.output_path || '');
+          toast(ok ? '文件路径已复制' : '复制失败，请手动选择路径', ok ? 'ok' : 'warn', 2600);
+        } else if (action === 'open-folder') {
+          try { await api.openFolder(clip.output_path || ''); }
+          catch (e) { toast(`打开失败：${e.message}`, 'err', 5000); }
+        } else if (action === 'fullparams') {
+          const jobNow = _tlClipJob(clip);
+          if (jobNow) {
+            _showWorkParams({
+              title: clip.title || _fileNameOf(clip.output_path),
+              name: _fileNameOf(clip.output_path),
+              path: clip.output_path,
+            }, jobNow, info);
+          }
+        } else if (action === 'pip-lock') {
+          _tlSetOverlayTransform(clip, t => { t.lock = !t.lock; });
+        } else if (action === 'pip-reset') {
+          _tlSetOverlayTransform(clip, t => { t.x = 0.5; t.y = 0.5; t.w = 1; t.h = 1; t.lock = true; t.fit = 'contain'; });
+        } else if (action === 'detach-audio') {
+          detachSelectedAudio();
+        }
+      };
+    });
+  }
+  function _tlAdjustTarget() {
+    const picked = selectedRanges();
+    if (picked.length === 1 && !_tlSelectedExtra) {
+      const clip = picked[0].clip;
+      return {
+        clip, track: null, isExtra: false, kind: 'video',
+        media: 'video', bakeGeometry: true,
+        info: _tlMeta.get(clip.output_path) || null, range: picked[0],
+      };
+    }
+    if (!picked.length && _tlSelectedExtra) {
+      const tr = extraTracks.find(t => t.id === _tlSelectedExtra.trackId) || null;
+      const clip = tr?.clips?.find(c => c.clip_id === _tlSelectedExtra.clipId) || null;
+      if (tr && clip) {
+        const info = _tlMeta.get(clip.output_path) || null;
+        const range = info ? _timelineClipRange(clip, info) : null;
+        const isAudio = tr.kind === 'audio';
+        return {
+          clip, track: tr, isExtra: true, kind: tr.kind,
+          media: isAudio ? 'audio' : 'video', bakeGeometry: false,
+          info, range,
+        };
+      }
+    }
+    return null;
+  }
+  function _tlFindClipById(id) {
+    const v = order.find(c => c.clip_id === id);
+    if (v) return v;
+    for (const t of extraTracks) {
+      const c = (t.clips || []).find(x => x.clip_id === id);
+      if (c) return c;
+    }
+    return null;
+  }
+  function _tlAdjView(target) {
+    const view = _tlClipAdjust(target.clip);
+    if (target.isExtra && target.track?.kind === 'video') {
+      const t = _tlNormTransform(target.clip);
+      view.video.x = t.x * 100;
+      view.video.y = t.y * 100;
+      view.video.scale = t.w * 100;
+    }
+    return view;
+  }
+  function _tlAdjSetValue(target, key, value) {
+    const clip = target.clip;
+    if (!adjustUndoSnapshot) adjustUndoSnapshot = _tlHistorySnapshot(order);
+    if (target.isExtra && target.kind === 'video') {
+      const t = _tlNormTransform(clip);
+      if (key === 'video.x') {
+        t.x = _tlAdjClamp(value, 50, 0, 100) / 100;
+        clip.transform = { ...t };
+        _syncPipPreview();
+        return;
+      }
+      if (key === 'video.y') {
+        t.y = _tlAdjClamp(value, 50, 0, 100) / 100;
+        clip.transform = { ...t };
+        _syncPipPreview();
+        return;
+      }
+      if (key === 'video.scale') {
+        const s = _tlAdjClamp(value, 100, 10, 200) / 100;
+        t.w = s; t.h = s;
+        clip.transform = { ...t };
+        _syncPipPreview();
+        return;
+      }
+    }
+    const adj = _tlClipAdjust(clip);
+    _tlSetAdjPath(adj, key, value);
+    clip.adjust = _tlNormAdjust(adj);
+    if (target.isExtra && target.kind === 'video') _syncPipPreview();
+  }
+  function _tlAdjustBaseForBake(target) {
+    const { clip, info, range } = target;
+    const meta = clip.adjust_meta && typeof clip.adjust_meta === 'object' ? clip.adjust_meta : null;
+    const hasMeta = !!(meta && meta.path
+      && Number.isFinite(Number(meta.start)) && Number.isFinite(Number(meta.end)));
+    const curSpeed = hasMeta && Number(meta.speed) > 0 ? Number(meta.speed) : 1;
+    const prevReverse = !!(hasMeta && meta.reverse);
+    const dur = Number(info?.duration) || 0;
+    let effStart, effEnd;
+    if (range) {
+      effStart = range.effStart / FPS;
+      effEnd = range.effEnd / FPS;
+    } else {
+      effStart = Math.max(0, Number(clip.trim_start) || 0);
+      effEnd = (clip.trim_end === null || clip.trim_end === undefined || clip.trim_end === '')
+        ? dur : Number(clip.trim_end);
+    }
+    if (!hasMeta) {
+      return {
+        path: clip.output_path, start: Math.max(0, effStart),
+        end: Math.max(0, effEnd), curSpeed: 1, prevReverse: false, meta: null,
+      };
+    }
+    const ms = Number(meta.start), me = Number(meta.end);
+    let baseStart, baseEnd;
+    if (prevReverse) {
+      baseStart = me - effEnd * curSpeed;
+      baseEnd = me - effStart * curSpeed;
+    } else {
+      baseStart = ms + effStart * curSpeed;
+      baseEnd = ms + effEnd * curSpeed;
+    }
+    baseStart = Math.max(ms, Math.min(me, baseStart));
+    baseEnd = Math.max(ms, Math.min(me, baseEnd));
+    if (!(baseEnd > baseStart + 0.001)) { baseStart = ms; baseEnd = me; }
+    return {
+      path: meta.path, start: baseStart, end: baseEnd,
+      curSpeed, prevReverse, meta,
+    };
+  }
+  function _tlAdjSetStatus(text, cls) {
+    const el = adjustPane?.querySelector('.tl-adj-status');
+    if (!el) return;
+    el.textContent = text;
+    el.className = 'tl-adj-status' + (cls ? ' ' + cls : '');
+  }
+  function scheduleAdjustApply(delay = 650) {
+    if (adjustTimer) clearTimeout(adjustTimer);
+    adjustTimer = setTimeout(() => {
+      adjustTimer = null;
+      applyAdjustNow();
+    }, delay);
+  }
+  async function applyAdjustNow() {
+    if (adjustBusy) { adjustAgain = true; return; }
+    const target = _tlAdjustTarget();
+    if (!target) return;
+    const snapshotObj = _tlClipAdjust(target.clip);
+    const snapshot = JSON.stringify(snapshotObj);
+    const base = _tlAdjustBaseForBake(target);
+    if (!base.path || !(base.end > base.start + 0.001)) {
+      _tlAdjSetStatus('无法确定调节范围', 'err');
+      return;
+    }
+    const clipId = target.clip.clip_id;
+    const media = target.media;
+    const bakeGeometry = target.bakeGeometry;
+    const fps = Number(target.info?.fps) || FPS;
+    const isOverlayVideo = !!(target.isExtra && target.kind === 'video');
+    if (isOverlayVideo) {
+      const def = _tlDefaultAdjust();
+      const pickBaked = (a) => JSON.stringify({
+        audio: a.audio, speed: a.speed, color: a.color,
+      });
+      const currentSig = pickBaked(snapshotObj);
+      let storedSig = null;
+      if (target.clip.adjust_baked && typeof target.clip.adjust_baked === 'object') {
+        storedSig = pickBaked(_tlNormAdjust(target.clip.adjust_baked));
+      } else if (!target.clip.adjust_meta) {
+        storedSig = pickBaked(def);
+      }
+      if (storedSig && storedSig === currentSig) {
+        if (!adjustUndoSnapshot) adjustUndoSnapshot = _tlHistorySnapshot(order);
+        const h = _tlHistoryState();
+        h.undo.push(adjustUndoSnapshot);
+        if (h.undo.length > 80) h.undo.shift();
+        h.redo = [];
+        adjustUndoSnapshot = null;
+        if (target.clip.adjust) target.clip.adjust = snapshotObj;
+        saveProject({ clips: order, settings: st() });
+        _tlAdjSetStatus('已应用', '');
+        return;
+      }
+    }
+    adjustBusy = true;
+    _tlAdjSetStatus('正在渲染派生文件…', 'busy');
+    try {
+      const res = await api.clipAdjust({
+        path: base.path, project_id: pid, adjust: snapshotObj,
+        trim_start: base.start, trim_end: base.end,
+        media, bake_geometry: bakeGeometry, fps,
+      });
+      const live = _tlFindClipById(clipId);
+      if (!live) return;
+      const liveInfo = await api.probeVideo(res.path, FPS).catch(() => null);
+      if (!liveInfo || liveInfo.error) throw new Error('调节后的文件信息无法读取');
+      const newer = !!live.adjust && JSON.stringify(_tlClipAdjust(live)) !== snapshot;
+      if (!newer) {
+        const h = _tlHistoryState();
+        h.undo.push(adjustUndoSnapshot || _tlHistorySnapshot(order));
+        if (h.undo.length > 80) h.undo.shift();
+        h.redo = [];
+        adjustUndoSnapshot = null;
+      }
+      const oldOut = live.output_path;
+      if (!live.source_path) live.source_path = oldOut;
+      live.output_path = res.path;
+      live.trim_start = 0;
+      live.trim_end = null;
+      live.overlap_trim = 'none';
+      live.adjust_meta = {
+        path: base.path, start: base.start, end: base.end,
+        speed: snapshotObj.speed.factor, reverse: !!snapshotObj.speed.reverse,
+      };
+      if (isOverlayVideo) {
+        live.adjust_baked = {
+          audio: snapshotObj.audio,
+          speed: snapshotObj.speed,
+          color: snapshotObj.color,
+        };
+      }
+      if (!newer) live.adjust = snapshotObj;
+      _tlMeta.set(res.path, liveInfo);
+      saveProject({ clips: order, settings: st() });
+      if (newer) {
+        adjustAgain = true;
+      } else if (holder && holder.isConnected) {
+        renderClips(holder, true);
+      }
+    } catch (e) {
+      _tlAdjSetStatus(`应用失败：${e.message || e}`, 'err');
+      toast(`调节应用失败：${e.message || e}`, 'err', 6200);
+    } finally {
+      adjustBusy = false;
+      if (adjustAgain) {
+        adjustAgain = false;
+        scheduleAdjustApply(120);
+      }
+    }
+  }
+  function _tlAdjHeadHtml(target) {
+    const title = target.clip.title || _fileNameOf(target.clip.output_path);
+    const kindLabel = target.isExtra
+      ? (target.kind === 'audio' ? '独立音频' : '叠加视频') : 'V1 主视频';
+    const applied = !!target.clip.adjust || !!target.clip.adjust_meta;
+    return `<div class="tl-adj-head"><b title="${escHtml(title)}">${escHtml(title)}</b><span class="tl-adj-kind">${kindLabel}</span></div>
+      <div class="tl-adj-note">调节会写入新的派生文件（原文件不变）。<span class="tl-adj-status">${applied ? '已应用' : '默认值'}</span></div>`;
+  }
+  function _tlVideoSubtabsHtml() {
+    return `<div class="tl-adj-subtabs">${[
+      ['basic', '基础'], ['mask', '蒙版'], ['key', '抠图'],
+    ].map(([id, label]) => `<button class="tl-adj-subtab${_tlVideoSubtab === id ? ' on' : ''}" type="button" data-adj-subtab="${id}">${label}</button>`).join('')}</div>`;
+  }
+  function _tlAdjVideoHtml(target, view) {
+    if (target.media === 'audio') {
+      return '<div class="tl-adj-empty">音频片段没有画面，可调节「音频」和「变速」。</div>';
+    }
+    const v = view.video;
+    const k = view.key;
+    const m = view.mask;
+    const scaleMax = target.isExtra ? 200 : 300;
+    let h = _tlVideoSubtabsHtml();
+    if (_tlVideoSubtab === 'mask') {
+      h += _tlAdjSelectHtml('mask.shape', '蒙版形状', m.shape, [
+        ['none', '无'], ['rectangle', '矩形'], ['ellipse', '椭圆'], ['linear', '线性渐变'],
+      ]);
+      h += _tlAdjSliderHtml('mask.x', '中心 X', m.x, 0, 100, 0.5, '%');
+      h += _tlAdjSliderHtml('mask.y', '中心 Y', m.y, 0, 100, 0.5, '%');
+      h += _tlAdjSliderHtml('mask.w', '宽度', m.w, 1, 100, 1, '%');
+      h += _tlAdjSliderHtml('mask.h', '高度', m.h, 1, 100, 1, '%');
+      h += _tlAdjSliderHtml('mask.rotation', '旋转', m.rotation, -180, 180, 1, '°');
+      h += _tlAdjSliderHtml('mask.feather', '羽化', m.feather, 0, 50, 1, '%');
+      h += _tlAdjCheckHtml('mask.invert', '反转蒙版', m.invert);
+      h += '<div class="tl-adj-note">矩形/椭圆使用中心、宽高、旋转和羽化；线性渐变使用中心、旋转和羽化（宽度/高度不参与）。叠加视频的蒙版在合并时产生真实透明，V1 的蒙版外区域显示黑底。</div>';
+      return h;
+    }
+    if (_tlVideoSubtab === 'key') {
+      h += _tlAdjSelectHtml('key.mode', '抠图方式', k.mode, [
+        ['off', '关闭'], ['green', '绿幕'], ['blue', '蓝幕'],
+        ['black', '黑色背景'], ['white', '白色背景'], ['custom', '自定义颜色'],
+      ]);
+      if (k.mode === 'custom') {
+        h += `<label class="tl-adj-row"><span class="tl-adj-label">抠图颜色</span><input class="tl-adj-color" type="color" data-adj-key="key.color" value="${escHtml(k.color)}"><span class="tl-adj-unit"></span></label>`;
+      }
+      h += _tlAdjSliderHtml('key.similarity', '相似度', k.similarity, 0, 100, 1, '%');
+      h += _tlAdjSliderHtml('key.blend', '边缘柔和', k.blend, 0, 100, 1, '%');
+      h += _tlAdjCheckHtml('key.spill', '去除绿/蓝溢色', k.spill);
+      h += '<div class="tl-adj-note">绿幕/蓝幕/自定义颜色使用色度抠像，黑色/白色背景使用亮度抠像。叠加视频抠掉的部分变透明，V1 抠掉的部分显示黑底。相似度越高，被抠掉的颜色范围越大；边缘柔和控制过渡；去溢色只对绿幕/蓝幕生效。</div>';
+      return h;
+    }
+    h += '<div class="tl-adj-section">';
+    h += _tlAdjSliderHtml('video.opacity', '不透明度', v.opacity, 0, 100, 1, '%');
+    h += _tlAdjSliderHtml('video.scale', '缩放', v.scale, 10, scaleMax, 1, '%');
+    h += _tlAdjSliderHtml('video.x', '坐标 X', v.x, 0, 100, 0.5, '%');
+    h += _tlAdjSliderHtml('video.y', '坐标 Y', v.y, 0, 100, 0.5, '%');
+    h += _tlAdjSliderHtml('video.rotation', '旋转', v.rotation, -180, 180, 1, '°');
+    h += '</div>';
+    h += `<div class="tl-adj-section"><div class="tl-adj-subtitle">镜像</div>${_tlAdjCheckHtml('video.mirror_x', '水平镜像', v.mirror_x)}${_tlAdjCheckHtml('video.mirror_y', '垂直镜像', v.mirror_y)}</div>`;
+    h += '<div class="tl-adj-section"><div class="tl-adj-subtitle">裁剪</div>';
+    h += _tlAdjSliderHtml('video.crop.left', '裁左', v.crop.left, 0, 45, 1, '%');
+    h += _tlAdjSliderHtml('video.crop.top', '裁上', v.crop.top, 0, 45, 1, '%');
+    h += _tlAdjSliderHtml('video.crop.right', '裁右', v.crop.right, 0, 45, 1, '%');
+    h += _tlAdjSliderHtml('video.crop.bottom', '裁下', v.crop.bottom, 0, 45, 1, '%');
+    h += '</div>';
+    if (target.isExtra) {
+      h += '<div class="tl-adj-note">叠加视频的坐标、缩放对应预览中的画中画框；旋转、镜像、裁剪、不透明度在合并时合成，并即时反映在预览框上。调色、变速、音频会生成派生文件。</div>';
+    } else {
+      h += '<div class="tl-adj-note">画面变换会烘焙到派生文件，旋转或缩放后露出的区域为黑底。原文件不修改。</div>';
+    }
+    return h;
+  }
+  function _tlAdjAudioHtml(target, view) {
+    const hasAudio = !!target.info?.has_audio;
+    const dis = !hasAudio;
+    let h = dis ? '<div class="tl-adj-note">当前片段没有音频，音频调节不可用。</div>' : '';
+    h += _tlAdjSliderHtml('audio.volume', '音量', view.audio.volume, -60, 12, 0.5, 'dB', dis);
+    h += _tlAdjSliderHtml('audio.fade_in', '淡入', view.audio.fade_in, 0, 10, 0.1, '秒', dis);
+    h += _tlAdjSliderHtml('audio.fade_out', '淡出', view.audio.fade_out, 0, 10, 0.1, '秒', dis);
+    h += _tlAdjSelectHtml('audio.denoise', '声音降噪', view.audio.denoise,
+      [['off', '无'], ['low', '低'], ['mid', '中'], ['high', '高']], dis);
+    h += '<div class="tl-adj-note">音量以 dB 计，淡入/淡出按调节后的片段时长计算；降噪提供低/中/高三档。</div>';
+    return h;
+  }
+  function _tlAdjSpeedHtml(target, view) {
+    const dur = target.range ? target.range.durationFrames / FPS : (Number(target.info?.duration) || 0);
+    const appliedSpeed = Number(target.clip.adjust_meta?.speed) > 0
+      ? Number(target.clip.adjust_meta.speed) : 1;
+    const baseDur = dur * appliedSpeed;
+    const curDur = baseDur / view.speed.factor;
+    let h = '<div class="tl-adj-subtabs"><span class="tl-adj-subtab on">常规变速</span><span class="tl-adj-subtab disabled" title="曲线变速暂未实现">曲线变速</span></div>';
+    h += _tlAdjSliderHtml('speed.factor', '倍速', view.speed.factor, 0.25, 4, 0.05, '×');
+    h += `<label class="tl-adj-row"><span class="tl-adj-label">自定义时长</span><input class="tl-adj-duration" type="number" min="0.1" step="0.05" value="${curDur.toFixed(2)}"><span class="tl-adj-unit">秒</span></label>`;
+    h += `<div class="tl-adj-note">当前片段约 ${curDur.toFixed(2)} 秒；调节前长度约 ${baseDur.toFixed(2)} 秒。输入目标时长会反算倍速。</div>`;
+    h += _tlAdjCheckHtml('speed.pitch', '声音变调（音调随倍速改变）', view.speed.pitch);
+    h += _tlAdjCheckHtml('speed.reverse', '倒放（视频与音频）', view.speed.reverse);
+    h += '<div class="tl-adj-note">曲线变速暂未实现；常规变速和倒放会烘焙到派生文件。</div>';
+    return h;
+  }
+  function _tlAdjColorHtml(view) {
+    let h = '';
+    for (const [k, label] of TL_ADJ_COLOR_KEYS) {
+      const abs = k === 'sharpness' || k === 'fade' || k === 'vignette';
+      h += _tlAdjSliderHtml('color.' + k, label, view.color[k], abs ? 0 : -100, 100, 1, '');
+    }
+    h += '<div class="tl-adj-note">色温正值偏暖、负值偏冷；高光/阴影分别调整亮部与暗部；调色会在应用时烘焙到派生文件。</div>';
+    return h;
+  }
+  function _tlAdjMarkerHtml() {
+    const marks = _tlMarkers();
+    let h = '<div class="tl-adj-marker-bar"><button class="btn small ghost" type="button" data-adj-marker="toggle">⚑ 在播放头添加/移除标记</button></div>';
+    if (!marks.length) {
+      h += '<div class="tl-adj-empty">你可以在时间线上添加自己的标记</div>';
+    } else {
+      h += `<div class="tl-adj-markers">${marks.map(f => `<div class="tl-adj-marker"><button class="btn small ghost tl-adj-marker-jump" type="button" data-marker-jump="${f}" title="跳到该标记">⚑ ${_tlFmtTC(f)}</button><button class="btn small ghost tl-adj-marker-del" type="button" data-marker-del="${f}" title="删除标记">删除</button></div>`).join('')}</div>`;
+    }
+    h += '<div class="tl-adj-note">标记属于时间线，保存在项目设置中；时间线标尺上也会显示橙色旗标，点旗标可跳转、右键可删除。</div>';
+    return h;
+  }
+  function refreshAdjustPanel() {
+    if (!adjustPane) return;
+    const tab = _tlInspectorTab;
+    adjTabs.forEach(b => {
+      const on = b.dataset.adjTab === tab;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    if (infoBody) infoBody.hidden = tab !== 'info';
+    adjustPane.hidden = tab === 'info';
+    if (tab === 'info') return;
+    adjustPane.oninput = null;
+    adjustPane.onchange = null;
+    adjustPane.onclick = null;
+    if (tab === 'marker') {
+      adjustPane.innerHTML = _tlAdjMarkerHtml();
+      adjustPane.onclick = (e) => {
+        const toggle = e.target.closest('[data-adj-marker]');
+        if (toggle) {
+          const f = clamp(Math.round(_tlPlayheadFrame), 0, totalFrames);
+          const marks = _tlMarkers();
+          const at = marks.indexOf(f);
+          if (at >= 0) marks.splice(at, 1); else marks.push(f);
+          saveProject({ settings: st() });
+          if (holder && holder.isConnected) renderClips(holder, true);
+          toast(at >= 0 ? `已移除 ${_tlFmtTC(f)} 的标记点` : `已在 ${_tlFmtTC(f)} 添加标记点`, 'ok', 2600);
+          return;
+        }
+        const jump = e.target.closest('[data-marker-jump]');
+        if (jump) {
+          const f = Number(jump.dataset.markerJump);
+          if (Number.isFinite(f)) loadPreviewAt(f, { pause: true });
+          return;
+        }
+        const del = e.target.closest('[data-marker-del]');
+        if (del) {
+          const f = Number(del.dataset.markerDel);
+          const marks = _tlMarkers();
+          const at = marks.indexOf(f);
+          if (at >= 0) marks.splice(at, 1);
+          saveProject({ settings: st() });
+          if (holder && holder.isConnected) renderClips(holder, true);
+          toast('标记点已删除', 'ok', 2200);
+        }
+      };
+      return;
+    }
+    const target = _tlAdjustTarget();
+    if (!target) {
+      adjustPane.innerHTML = `<div class="tl-adj-empty">${selectedRanges().length > 1 ? '一次只能调节一个片段，请先只选中一个片段。' : '点击时间线上的单个片段后进行调节。'}</div>`;
+      return;
+    }
+    const view = _tlAdjView(target);
+    let body = '';
+    if (tab === 'video') body = _tlAdjVideoHtml(target, view);
+    else if (tab === 'audio') body = _tlAdjAudioHtml(target, view);
+    else if (tab === 'speed') body = _tlAdjSpeedHtml(target, view);
+    else if (tab === 'color') body = _tlAdjColorHtml(view);
+    adjustPane.innerHTML = _tlAdjHeadHtml(target)
+      + `<div class="tl-adj-body">${body}</div>`
+      + '<div class="tl-adj-actions"><button class="btn small ghost" type="button" data-adj-reset="all">重置全部调节</button></div>';
+    const handleEdit = (e) => {
+      const t = _tlAdjustTarget();
+      if (!t) return;
+      const el = e.target.closest('[data-adj-key]');
+      if (el) {
+        const key = el.dataset.adjKey;
+        let val;
+        if (el.type === 'checkbox') val = !!el.checked;
+        else if (el.tagName === 'SELECT') val = el.value;
+        else if (el.type === 'color') val = String(el.value || '');
+        else val = Number(el.value);
+        if (el.type !== 'checkbox' && el.type !== 'color'
+          && el.tagName !== 'SELECT' && !Number.isFinite(val)) return;
+        _tlAdjSetValue(t, key, val);
+        if (el.type !== 'checkbox' && el.type !== 'color' && el.tagName !== 'SELECT') {
+          const row = el.closest('.tl-adj-row');
+          row?.querySelectorAll('[data-adj-key]').forEach(sib => {
+            if (sib !== el && sib.dataset.adjKey === key) sib.value = el.value;
+          });
+        }
+        if (key === 'speed.factor') {
+          const dur = t.range ? t.range.durationFrames / FPS : (Number(t.info?.duration) || 0);
+          const applied = Number(t.clip.adjust_meta?.speed) > 0 ? Number(t.clip.adjust_meta.speed) : 1;
+          const curDur = dur * applied / _tlClipAdjust(t.clip).speed.factor;
+          const durEl = adjustPane.querySelector('.tl-adj-duration');
+          if (durEl && Number.isFinite(curDur) && curDur > 0) durEl.value = curDur.toFixed(2);
+        }
+      } else {
+        const durEl = e.target.closest('.tl-adj-duration');
+        if (!durEl) return;
+        const targetDur = Number(durEl.value);
+        if (!Number.isFinite(targetDur) || targetDur <= 0.01) return;
+        const dur = t.range ? t.range.durationFrames / FPS : (Number(t.info?.duration) || 0);
+        const applied = Number(t.clip.adjust_meta?.speed) > 0 ? Number(t.clip.adjust_meta.speed) : 1;
+        const baseDur = dur * applied;
+        const factor = _tlAdjClamp(baseDur / targetDur, 1, 0.25, 4);
+        _tlAdjSetValue(t, 'speed.factor', factor);
+        adjustPane.querySelectorAll('[data-adj-key="speed.factor"]').forEach(inp => { inp.value = factor; });
+      }
+      _tlAdjSetStatus('未应用（自动渲染中…）', 'pending');
+      scheduleAdjustApply(el && el.type === 'number' ? 1000 : 650);
+    };
+    adjustPane.oninput = handleEdit;
+    adjustPane.onchange = handleEdit;
+    adjustPane.onclick = (e) => {
+      const sub = e.target.closest('[data-adj-subtab]');
+      if (sub) {
+        const id = sub.dataset.adjSubtab;
+        if (['basic', 'mask', 'key'].includes(id)) {
+          _tlVideoSubtab = id;
+          refreshAdjustPanel();
+        }
+        return;
+      }
+      if (!e.target.closest('[data-adj-reset]')) return;
+      const t = _tlAdjustTarget();
+      if (!t) return;
+      if (!t.clip.adjust && !t.clip.adjust_meta) {
+        toast('当前片段没有已应用的调节', 'info', 2400);
+        return;
+      }
+      if (!adjustUndoSnapshot) adjustUndoSnapshot = _tlHistorySnapshot(order);
+      t.clip.adjust = _tlDefaultAdjust();
+      _tlAdjSetStatus('正在重置…', 'busy');
+      scheduleAdjustApply(0);
+    };
+  }
+  function refreshInspector() {
+    refreshClipInfo();
+    refreshAdjustPanel();
+    _syncPipPreview();
+    const picked = selectedRanges();
+    const count = picked.length;
+    const allSelected = count > 0 && count === ranges.length;
+    selectAllBtn.textContent = allSelected ? '取消全选' : '全选';
+    selectAllBtn.title = allSelected
+      ? '取消所有片段选择；也可按住 Ctrl 点击单个片段取消'
+      : '选中全部片段；也可按住 Ctrl 逐个加选或取消';
+    selectAllBtn.setAttribute('aria-pressed', allSelected ? 'true' : 'false');
+    delBtn.disabled = count === 0;
+    const colorLabel = inspColor.closest('label');
+    if (!count && _tlSelectedExtra) {
+      const tr = extraTracks.find(t => t.id === _tlSelectedExtra.trackId);
+      const ec = tr?.clips.find(c => c.clip_id === _tlSelectedExtra.clipId);
+      if (ec) {
+        inspName.textContent = `${tr.name || '额外轨'} · ${ec.title || _fileNameOf(ec.output_path)}`;
+        inspName.title = ec.output_path || '';
+        inspStart.disabled = true; inspEnd.disabled = true; inspOverlap.disabled = true;
+        inspStart.value = ''; inspEnd.value = '';
+        inspStart.placeholder = '—'; inspEnd.placeholder = '—';
+        inspOverlapLabel.textContent = '额外轨片段';
+        inspOverlap.title = '额外轨的裁剪请用片段两端手柄；下方入点/出点只编辑 V1 片段。';
+        inspOverlap.innerHTML = '<option value="">用片段两端手柄裁剪</option>';
+        inspOverlap.value = '';
+        inspColor.disabled = true; inspColor.checked = false; inspColor.indeterminate = false;
+        inspColorLabel.textContent = '色调匹配仅适用于 V1 片段';
+        colorLabel.title = '额外轨暂不支持色调匹配';
+        delBtn.disabled = !!tr.locked;
+        return;
+      }
+    }
+    if (!count) {
+      inspName.textContent = '未选择片段';
+      inspName.title = '点击时间线片段可单选；按住 Ctrl 点击可多选或取消，全选按钮可选中全部';
+      inspStart.disabled = true; inspEnd.disabled = true; inspOverlap.disabled = true;
+      inspStart.value = ''; inspEnd.value = '';
+      inspStart.placeholder = '—'; inspEnd.placeholder = '—';
+      inspOverlapLabel.textContent = '重叠帧处理';
+      inspOverlap.title = '先选择片段';
+      inspOverlap.innerHTML = '<option value="">未选择片段</option>';
+      inspOverlap.value = '';
+      inspColor.disabled = true;
+      inspColor.checked = false;
+      inspColor.indeterminate = false;
+      inspColorLabel.textContent = '自动匹配上一段结尾色调（最后 39 帧）';
+      colorLabel.title = '选择片段后可用；首段是后续片段的衔接色调基准';
+      return;
+    }
+    inspStart.disabled = false; inspEnd.disabled = false; inspOverlap.disabled = false;
+    if (count === 1) {
+      const c = picked[0].clip;
+      inspName.textContent = `${picked[0].index + 1}. ${c.title || _fileNameOf(c.output_path)}`;
+      inspName.title = `${c.output_path || ''}\n${overlapHint(c)}`.trim();
+    } else {
+      inspName.textContent = `已选 ${count} 个片段`;
+      inspName.title = picked.map(r => r.clip.title || _fileNameOf(r.clip.output_path)).join('\n');
+    }
+
+    const frameSec = (frame) => String(Number((frame / FPS).toFixed(4)));
+    const starts = picked.map(r => r.effStart);
+    const commonStart = starts.every(v => v === starts[0]);
+    inspStart.value = commonStart ? frameSec(starts[0]) : '';
+    inspStart.placeholder = commonStart ? '0' : '多个值';
+
+    const ends = picked.map(r => r.effEnd >= r.totalFrames ? null : r.effEnd);
+    const commonEnd = ends.every(v => (
+      v === ends[0]
+    ));
+    inspEnd.value = commonEnd && ends[0] !== null ? frameSec(ends[0]) : '';
+    inspEnd.placeholder = commonEnd ? '结尾' : '多个值';
+    const hasPendingOverlap = picked.some(r => (r.clip.overlap_trim || 'none') !== 'none');
+    inspStart.title = hasPendingOverlap
+      ? '当前显示重叠帧裁切后的时间线入点；修改入点/出点后，重叠帧处理会自动固化到片段并失效'
+      : '片段入点秒数';
+    inspEnd.title = hasPendingOverlap
+      ? '当前显示重叠帧裁切后的时间线出点；修改入点/出点后，重叠帧处理会自动固化到片段并失效'
+      : '片段出点秒数，留空表示到结尾';
+
+    const overlapTrims = picked.map(r => r.clip.overlap_trim || 'none');
+    const overlapFrames = picked.map(r => Math.max(1, Number(overlapFramesOf(r.clip)) || 39));
+    const commonOverlapFrames = overlapFrames.every(v => v === overlapFrames[0]) ? overlapFrames[0] : null;
+    const commonOverlapTrim = overlapTrims.every(v => v === overlapTrims[0]) ? overlapTrims[0] : '';
+    inspOverlapLabel.textContent = commonOverlapFrames
+      ? `重叠帧处理（${commonOverlapFrames}帧）`
+      : '重叠帧处理（各片段按自身帧数）';
+    inspOverlap.title = commonOverlapFrames
+      ? `所选片段按${commonOverlapFrames}帧重叠处理${count === 1 ? `：${overlapHint(picked[0].clip)}` : ''}`
+      : '所选片段的重叠帧数不同，批量处理时每个片段按自己保存的帧数裁切';
+    if (hasPendingOverlap) {
+      inspOverlap.title += '。当前已按重叠帧裁切后的时间线显示；之后再次裁剪片段或修改入点/出点，会自动固化并取消重叠帧处理';
+    }
+    const overlapOptions = commonOverlapFrames
+      ? `<option value="none">不裁切（完整保留）</option>
+         <option value="head">裁掉前 ${commonOverlapFrames} 帧</option>
+         <option value="tail">裁掉后 ${commonOverlapFrames} 帧</option>`
+      : `<option value="none">不裁切（完整保留）</option>
+         <option value="head">裁掉前部重叠帧</option>
+         <option value="tail">裁掉后部重叠帧</option>`;
+    inspOverlap.innerHTML = commonOverlapTrim
+      ? overlapOptions
+      : `<option value="" disabled selected>多个值（点击统一设置）</option>${overlapOptions}`;
+    inspOverlap.value = commonOverlapTrim;
+
+    const colorTargets = picked.filter(r => r.index > 0);
+    if (!colorTargets.length) {
+      inspColor.disabled = true;
+      inspColor.checked = picked[0].clip.color_match !== false;
+      inspColor.indeterminate = false;
+      inspColorLabel.textContent = '首段（衔接色调基准）';
+      colorLabel.title = '第一段是后续片段的衔接色调基准';
+    } else {
+      const values = colorTargets.map(r => r.clip.color_match !== false);
+      const allTrue = values.every(Boolean);
+      const allFalse = values.every(v => !v);
+      inspColor.disabled = false;
+      inspColor.indeterminate = !allTrue && !allFalse;
+      inspColor.checked = allTrue;
+      inspColorLabel.textContent = '自动匹配上一段结尾色调（最后 39 帧）';
+      colorLabel.title = `取上一段保留画面的最后39帧与本段裁切后的开头39帧对齐色调；只做小幅校正${picked.some(r => r.index === 0) ? '。首段始终作为衔接色调基准，不参与这个开关' : ''}`;
+    }
+  }
+  function applyInspectorChange(field) {
+    if (_tlV1Locked()) { toast('V1 已锁定，请先解锁再修改片段', 'warn', 3000); refreshInspector(); return; }
+    const picked = selectedRanges();
+    if (!picked.length) return;
+    const scheduleRender = () => setTimeout(() => {
+      if (holder && holder.isConnected) renderClips(holder, true);
+    }, 0);
+    if (field === 'color_match') {
+      const targets = picked.filter(r => r.index > 0);
+      if (!targets.length) { refreshInspector(); return; }
+      const next = inspColor.checked;
+      const before = JSON.stringify(order);
+      let applied = 0;
+      for (const r of targets) {
+        const c = r.clip;
+        if ((c.color_match !== false) !== next) {
+          c.color_match = next;
+          c.isNew = false;
+          applied += 1;
+        }
+      }
+      if (!applied) { refreshInspector(); return; }
+      _tlPushUndo(JSON.parse(before));
+      saveProject({ clips: order });
+      scheduleRender();
+      return;
+    }
+    if (field === 'overlap_trim') {
+      const next = inspOverlap.value || '';
+      if (!['none', 'head', 'tail'].includes(next)) { refreshInspector(); return; }
+      const before = JSON.stringify(order);
+      let applied = 0, skipped = 0;
+      for (const r of picked) {
+        const c = r.clip;
+        const info = _tlMeta.get(c.output_path);
+        if (!_timelineClipRange({ ...c, overlap_trim: next }, info)) {
+          skipped += 1;
+          continue;
+        }
+        if ((c.overlap_trim || 'none') === next) continue;
+        c.overlap_trim = next;
+        c.isNew = false;
+        applied += 1;
+      }
+      if (!applied) {
+        toast(skipped
+          ? '所选片段时长不足或范围无效，无法应用重叠帧裁切'
+          : '所选片段的重叠帧处理已经是当前值', 'warn', 4400);
+        refreshInspector();
+        return;
+      }
+      _tlPushUndo(JSON.parse(before));
+      saveProject({ clips: order });
+      if (skipped) toast(`已修改 ${applied} 个片段；${skipped} 个片段时长不足，未应用重叠帧裁切`, 'warn', 5200);
+      scheduleRender();
+      return;
+    }
+    let next;
+    if (field === 'trim_start') {
+      next = parseFloat(inspStart.value);
+      if (!Number.isFinite(next) || next < 0) {
+        toast('入点必须是不小于 0 的秒数', 'warn', 3600);
+        refreshInspector();
+        return;
+      }
+    } else if (field === 'trim_end') {
+      next = inspEnd.value === '' ? null : parseFloat(inspEnd.value);
+      if (next !== null && (!Number.isFinite(next) || next <= 0)) {
+        toast('出点必须是大于 0 的秒数，或留空表示到结尾', 'warn', 4200);
+        refreshInspector();
+        return;
+      }
+    } else {
+      return;
+    }
+    const before = JSON.stringify(order);
+    let applied = 0, skipped = 0;
+    for (const r of picked) {
+      const c = r.clip;
+      const info = _tlMeta.get(c.output_path);
+      const current = _timelineClipRange(c, info);
+      if (!current) { skipped += 1; continue; }
+      let startF, endF;
+      if (field === 'trim_start') {
+        startF = Math.round(next * FPS);
+        endF = current.effEnd;
+      } else {
+        startF = current.effStart;
+        endF = next === null ? current.totalFrames : Math.min(current.totalFrames, Math.round(next * FPS));
+      }
+      if (!Number.isFinite(startF) || startF < 0 || startF >= endF || endF > current.totalFrames) {
+        skipped += 1;
+        continue;
+      }
+      // 修改时间线前后时长会把当前有效的重叠帧裁切固化进新的入点/出点，
+      // 并清空重叠帧选项；之后再次选择裁掉 39 帧会在新范围上继续裁切。
+      const candidate = {
+        ...c,
+        trim_start: startF / FPS,
+        trim_end: endF >= current.totalFrames ? null : endF / FPS,
+        overlap_trim: 'none',
+      };
+      if (!_timelineClipRange(candidate, info)) { skipped += 1; continue; }
+      const same = (Number(c.trim_start) || 0) === candidate.trim_start
+        && (c.trim_end ?? null) === candidate.trim_end
+        && ((c.overlap_trim || 'none') === 'none');
+      if (same) continue;
+      c.trim_start = candidate.trim_start;
+      c.trim_end = candidate.trim_end;
+      c.overlap_trim = 'none';
+      c.isNew = false;
+      applied += 1;
+    }
+    if (!applied) {
+      toast(skipped
+        ? '所选片段的修剪范围无效：入点必须早于出点，并给重叠帧裁切留出余量'
+        : '所选片段的这项设置已经是当前值', 'warn', 4400);
+      refreshInspector();
+      return;
+    }
+    _tlPushUndo(JSON.parse(before));
+    saveProject({ clips: order });
+    if (skipped) toast(`已修改 ${applied} 个片段；${skipped} 个片段时长不足或范围无效，未修改`, 'warn', 5200);
+    scheduleRender();
+  }
+  inspStart.onchange = () => applyInspectorChange('trim_start');
+  inspEnd.onchange = () => applyInspectorChange('trim_end');
+  inspOverlap.onchange = () => applyInspectorChange('overlap_trim');
+  inspColor.onchange = () => applyInspectorChange('color_match');
+  selectAllBtn.onclick = () => {
+    const allIds = ranges.map(r => r.clip.clip_id);
+    const allSelected = allIds.length > 0 && allIds.every(id => _tlSelectedClipIds.has(id));
+    if (allSelected) {
+      _tlSelectedClipIds = new Set();
+      _tlSelectedClipId = '';
+      _tlSelectionAllowEmpty = true;
+    } else {
+      _tlSelectedClipIds = new Set(allIds);
+      _tlSelectionAllowEmpty = false;
+      if (!allIds.includes(_tlSelectedClipId)) _tlSelectedClipId = allIds[0] || '';
+    }
+    updateSelectionUI();
+  };
+
+  function refreshHistory() {
+    const h = _tlHistoryState();
+    undoBtn.disabled = !h.undo.length;
+    redoBtn.disabled = !h.redo.length;
+  }
+  function boundaries() {
+    const b = [0, totalFrames];
+    for (const r of ranges) { b.push(r.tlStart, r.tlEnd); }
+    return b;
+  }
+  let dropHighlightEl = null;
+  function _tlLaneUnderPoint(x, y) {
+    const hit = document.elementFromPoint(x, y);
+    if (!hit) return null;
+    const extra = hit.closest('.tl-extra-track');
+    if (extra) {
+      return {
+        type: extra.classList.contains('tl-extra-video-track') ? 'extraVideo' : 'extraAudio',
+        trackId: extra.dataset.extraTrack || '',
+        el: extra,
+      };
+    }
+    if (hit.closest('.tl-track')) return { type: 'v1', el: track };
+    return null;
+  }
+  function setDropHighlight(hit, bad = false) {
+    if (dropHighlightEl) {
+      dropHighlightEl.classList.remove('tl-drop-target', 'tl-drop-bad');
+      dropHighlightEl = null;
+    }
+    if (!hit?.el) return;
+    dropHighlightEl = hit.el;
+    dropHighlightEl.classList.add('tl-drop-target');
+    dropHighlightEl.classList.toggle('tl-drop-bad', bad);
+  }
+  function clearDropHighlight() {
+    if (dropHighlightEl) dropHighlightEl.classList.remove('tl-drop-target', 'tl-drop-bad');
+    dropHighlightEl = null;
+  }
+  function frameFromX(clientX, doSnap = true) {
+    const rect = track.getBoundingClientRect();
+    let f = Math.round((clientX - rect.left) / px * FPS);
+    f = clamp(f, 0, totalFrames);
+    if (doSnap && _tlSnap) {
+      const radius = 7 / px * FPS;
+      let best = null;
+      for (const b of boundaries()) {
+        const d = Math.abs(b - f);
+        if (d <= radius && (best === null || d < Math.abs(best - f))) best = b;
+      }
+      if (best !== null) f = best;
+    }
+    return f;
+  }
+  function findRangeAt(frame) {
+    if (!ranges.length) return null;
+    if (frame >= totalFrames) return ranges[ranges.length - 1];
+    for (const r of ranges) if (frame < r.tlEnd) return r;
+    return ranges[ranges.length - 1];
+  }
+  function updateTimecode() {
+    timecodeEl.textContent = `${_tlFmtTC(_tlPlayheadFrame)} / ${_tlFmtTC(totalFrames)}`;
+  }
+  function updatePlayheadUI(autoScroll = false) {
+    _tlPlayheadFrame = clamp(Math.round(_tlPlayheadFrame), 0, totalFrames);
+    const x = _tlPlayheadFrame / FPS * px;
+    playhead.style.left = `${x.toFixed(2)}px`;
+    rulerCursor.style.left = `${x.toFixed(2)}px`;
+    for (const c of wrap.querySelectorAll('.tl-lane-cursor')) c.style.left = `${x.toFixed(2)}px`;
+    updateTimecode();
+    if (autoScroll) {
+      const left = scrollEl.scrollLeft;
+      const right = left + scrollEl.clientWidth;
+      if (x < left + 20 || x > right - 20) scrollEl.scrollLeft = Math.max(0, x - 60);
+      _tlScrollLeft = scrollEl.scrollLeft;
+    }
+    if (playheadFrameEl) {
+      playheadFrameEl.textContent = `帧 ${_tlPlayheadFrame}`;
+      const viewLeft = scrollEl.scrollLeft;
+      const viewRight = viewLeft + (scrollEl.clientWidth || 0);
+      const half = (playheadFrameEl.offsetWidth || 44) / 2;
+      const inView = scrollEl.clientWidth > 0 && x >= viewLeft - 1 && x <= viewRight + 1;
+      let align = '';
+      if (x < half) align = 'left';
+      else if (x > widthPx - half) align = 'right';
+      if (inView) {
+        if (x - half < viewLeft + 2) align = 'left';
+        else if (x + half > viewRight - 2) align = 'right';
+      }
+      if (align) playheadFrameEl.dataset.align = align;
+      else delete playheadFrameEl.dataset.align;
+    }
+  }
+  function pausePreview() {
+    for (const v of [video, spareVideo]) {
+      try { if (!v.paused) v.pause(); } catch { /* */ }
+    }
+    _tlPausePreviewAudios();
+  }
+  function syncBasePreviewFlags() {
+    const audio = _tlBaseAudioEnabled();
+    for (const v of [video, spareVideo]) {
+      try { v.muted = !audio; } catch { /* */ }
+    }
+    previewStage.classList.toggle('tl-v1-hidden', !_tlBaseVideoVisible());
+  }
+  function _tlBuildPreviewAudios() {
+    _tlStopPreviewAudio();
+    previewAudios = [];
+    if (!previewAudioPool) return;
+    previewAudioPool.innerHTML = '';
+    for (const t of extraTracks) {
+      if (t.kind !== 'audio' || t.visible === false || t.muted) continue;
+      for (const c of t.clips || []) {
+        const info = _tlMeta.get(c.output_path);
+        const r = info ? _timelineClipRange(c, info) : null;
+        if (!info || !info.has_audio || !r) continue;
+        const a = document.createElement('audio');
+        a.className = 'tl-preview-audio';
+        a.preload = 'auto';
+        a.src = mediaUrl(c.output_path);
+        a.dataset.previewAudioClip = c.clip_id;
+        a.dataset.previewAudioTrack = t.id;
+        const vol = Number(c.volume ?? 1);
+        a.volume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1));
+        previewAudioPool.appendChild(a);
+        previewAudios.push({
+          el: a,
+          startSec: Math.max(0, Math.round(Number(c.start_frame) || 0)) / FPS,
+          sourceStart: r.effStart / FPS,
+          sourceEnd: r.effEnd / FPS,
+          clipId: c.clip_id,
+          trackId: t.id,
+        });
+      }
+    }
+    _tlPreviewAudios = previewAudios.map(s => s.el);
+  }
+  function _tlPausePreviewAudios() {
+    for (const s of previewAudios) {
+      try { if (!s.el.paused) s.el.pause(); } catch { /* */ }
+    }
+  }
+  function _tlSyncPreviewAudio(forcePlaying = null) {
+    const playing = forcePlaying === null ? !video.paused : !!forcePlaying;
+    const tNow = _tlPlayheadFrame / FPS;
+    for (const s of previewAudios) {
+      const a = s.el;
+      if (!playing) {
+        try { if (!a.paused) a.pause(); } catch { /* */ }
+        continue;
+      }
+      const dur = s.sourceEnd - s.sourceStart;
+      const inRange = dur > 0.001 && tNow >= s.startSec - 0.02 && tNow < s.startSec + dur - 0.005;
+      if (!inRange) {
+        try { if (!a.paused) a.pause(); } catch { /* */ }
+        continue;
+      }
+      if (a.readyState < 1) continue;
+      const srcTime = s.sourceStart + Math.max(0, tNow - s.startSec);
+      if (a.paused) {
+        try { a.currentTime = srcTime; } catch { /* */ }
+        const p = a.play();
+        if (p && p.catch) p.catch(() => {});
+      } else if (Math.abs((Number(a.currentTime) || 0) - srcTime) > 0.2) {
+        try { a.currentTime = srcTime; } catch { /* */ }
+      }
+    }
+  }
+  function _tlPipSelection() {
+    if (!_tlSelectedExtra) return null;
+    const tr = extraTracks.find(t => t.id === _tlSelectedExtra.trackId);
+    if (!tr || tr.kind !== 'video') return null;
+    const c = tr.clips.find(x => x.clip_id === _tlSelectedExtra.clipId);
+    return c ? { tr, c } : null;
+  }
+  function _tlPipBaseAspect() {
+    const info0 = ranges[0] ? _tlMeta.get(ranges[0].clip.output_path) : null;
+    return info0?.width && info0?.height ? info0.width / info0.height : 16 / 9;
+  }
+  function _layoutPipLayer() {
+    if (!pipLayer || pipLayer.hidden) return;
+    const sr = previewStage.getBoundingClientRect();
+    if (sr.width < 2 || sr.height < 2) return;
+    const ar = _tlPipBaseAspect();
+    let lw = sr.width, lh = sr.height;
+    if (lw / lh > ar) lw = lh * ar; else lh = lw / ar;
+    pipLayer.style.left = `${((sr.width - lw) / 2).toFixed(2)}px`;
+    pipLayer.style.top = `${((sr.height - lh) / 2).toFixed(2)}px`;
+    pipLayer.style.width = `${lw.toFixed(2)}px`;
+    pipLayer.style.height = `${lh.toFixed(2)}px`;
+  }
+  let pipKeyRaf = 0;
+  let pipKeyLastSig = '';
+  function _pipKeyActive(adj) {
+    return adj.key.mode !== 'off' || adj.mask.shape !== 'none';
+  }
+  function _stopPipKeyLoop() {
+    if (pipKeyRaf) {
+      cancelAnimationFrame(pipKeyRaf);
+      pipKeyRaf = 0;
+    }
+  }
+  function _applyPipDom(t) {
+    pipItem.style.left = `${((t.x - t.w / 2) * 100).toFixed(3)}%`;
+    pipItem.style.top = `${((t.y - t.h / 2) * 100).toFixed(3)}%`;
+    pipItem.style.width = `${(t.w * 100).toFixed(3)}%`;
+    pipItem.style.height = `${(t.h * 100).toFixed(3)}%`;
+    pipItem.dataset.lock = t.lock ? '1' : '0';
+    pipItem.dataset.fit = t.fit;
+    pipVideo.style.objectFit = t.fit === 'cover' ? 'cover' : t.fit === 'fill' ? 'fill' : 'contain';
+    const sel = _tlPipSelection();
+    const adj = _tlNormAdjust(sel?.c?.adjust);
+    const av = adj.video;
+    const transforms = [];
+    if (Math.abs(av.rotation) > 0.001) transforms.push(`rotate(${av.rotation}deg)`);
+    if (av.mirror_x) transforms.push('scaleX(-1)');
+    if (av.mirror_y) transforms.push('scaleY(-1)');
+    const cr = av.crop;
+    const clip = (cr.left || cr.top || cr.right || cr.bottom)
+      ? `inset(${cr.top}% ${cr.right}% ${cr.bottom}% ${cr.left}%)` : '';
+    for (const el of [pipVideo, pipCanvas]) {
+      if (!el) continue;
+      el.style.opacity = String(Math.max(0, Math.min(1, av.opacity / 100)));
+      el.style.transformOrigin = 'center center';
+      el.style.transform = transforms.length ? transforms.join(' ') : '';
+      el.style.clipPath = clip;
+    }
+    const canvasOn = !!sel && _pipKeyActive(adj);
+    if (pipCanvas) pipCanvas.hidden = !canvasOn;
+    pipVideo.style.visibility = canvasOn ? 'hidden' : '';
+    pipKeyLastSig = '';
+    if (canvasOn) _ensurePipKeyLoop();
+    else _stopPipKeyLoop();
+  }
+  function _ensurePipKeyLoop() {
+    if (pipKeyRaf) return;
+    const tick = () => {
+      pipKeyRaf = 0;
+      if (!pipLayer || pipLayer.hidden) return;
+      const sel = _tlPipSelection();
+      if (!sel) return;
+      const adj = _tlNormAdjust(sel.c.adjust);
+      if (!_pipKeyActive(adj)) {
+        if (pipCanvas) pipCanvas.hidden = true;
+        pipVideo.style.visibility = '';
+        return;
+      }
+      _drawPipKeyFrame(sel.c, adj);
+      pipKeyRaf = requestAnimationFrame(tick);
+    };
+    pipKeyRaf = requestAnimationFrame(tick);
+  }
+  function _pipHexRgb(color, fallback) {
+    const s = String(color || '').trim();
+    const m = /^#([0-9a-fA-F]{6})$/.exec(s);
+    if (!m) return fallback;
+    return [
+      parseInt(m[1].slice(0, 2), 16),
+      parseInt(m[1].slice(2, 4), 16),
+      parseInt(m[1].slice(4, 6), 16),
+    ];
+  }
+  function _drawPipKeyFrame(clip, adj) {
+    if (!pipCanvas) return;
+    const ctx = pipCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx || pipVideo.readyState < 2 || !pipVideo.videoWidth) return;
+    const boxW = Math.max(2, Math.round(pipItem.clientWidth));
+    const boxH = Math.max(2, Math.round(pipItem.clientHeight));
+    const cap = 480;
+    const scale = Math.min(1, cap / Math.max(boxW, boxH));
+    const cw = Math.max(2, Math.round(boxW * scale));
+    const ch = Math.max(2, Math.round(boxH * scale));
+    const sig = [
+      Math.round(pipVideo.currentTime * 1000), cw, ch,
+      JSON.stringify(adj.key), JSON.stringify(adj.mask), pipItem.dataset.fit || 'contain',
+    ].join('|');
+    if (sig === pipKeyLastSig) return;
+    pipKeyLastSig = sig;
+    if (pipCanvas.width !== cw || pipCanvas.height !== ch) {
+      pipCanvas.width = cw;
+      pipCanvas.height = ch;
+    }
+    ctx.clearRect(0, 0, cw, ch);
+    const vw = pipVideo.videoWidth, vh = pipVideo.videoHeight;
+    const fit = pipItem.dataset.fit || 'contain';
+    let dw, dh, dx, dy;
+    if (fit === 'fill') {
+      dw = cw; dh = ch; dx = 0; dy = 0;
+    } else {
+      const s = fit === 'cover' ? Math.max(cw / vw, ch / vh) : Math.min(cw / vw, ch / vh);
+      dw = vw * s; dh = vh * s; dx = (cw - dw) / 2; dy = (ch - dh) / 2;
+    }
+    try {
+      ctx.drawImage(pipVideo, dx, dy, dw, dh);
+    } catch { return; }
+    const keyMode = adj.key.mode;
+    const maskShape = adj.mask.shape;
+    if (keyMode === 'off' && maskShape === 'none') return;
+    let img;
+    try {
+      img = ctx.getImageData(0, 0, cw, ch);
+    } catch { return; }
+    const data = img.data;
+    const k = adj.key;
+    const m = adj.mask;
+    const sim = 0.01 + (Number(k.similarity) || 0) / 100 * 0.5;
+    const blend = (Number(k.blend) || 0) / 100 * 0.5;
+    let kr = 0, kg = 255, kb = 0;
+    if (keyMode === 'blue') { kr = 0; kg = 0; kb = 255; }
+    else if (keyMode === 'custom') {
+      [kr, kg, kb] = _pipHexRgb(k.color, [0, 255, 0]);
+    }
+    const chroma = keyMode === 'green' || keyMode === 'blue' || keyMode === 'custom';
+    const luma = keyMode === 'black' || keyMode === 'white';
+    const cx = cw * m.x / 100, cy = ch * m.y / 100;
+    const hw = Math.max(0.5, cw * m.w / 200), hh = Math.max(0.5, ch * m.h / 200);
+    const rad = (Number(m.rotation) || 0) * Math.PI / 180;
+    const co = Math.cos(rad), si = Math.sin(rad);
+    const minDim = Math.min(cw, ch);
+    const feather = Math.min(1, Math.max(0, Number(m.feather) || 0) / 100 * 0.5);
+    const hasMask = maskShape !== 'none';
+    const maskOn = hasMask;
+    const keyOn = keyMode !== 'off';
+    const spill = keyOn && k.spill && (keyMode === 'green' || keyMode === 'blue');
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < cw; x++) {
+        const i = (y * cw + x) * 4;
+        let r = data[i], g = data[i + 1], b = data[i + 2];
+        let alpha = 1;
+        if (chroma) {
+          const dr = r - kr, dg = g - kg, db = b - kb;
+          const d = Math.sqrt(dr * dr + dg * dg + db * db) / 441.6729559;
+          if (d <= sim) alpha = 0;
+          else if (blend > 0 && d < sim + blend) alpha = (d - sim) / blend;
+        } else if (luma) {
+          const l = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+          if (keyMode === 'black') {
+            if (l <= sim) alpha = 0;
+            else if (blend > 0 && l < sim + blend) alpha = (l - sim) / blend;
+          } else {
+            const edge = 1 - sim;
+            if (l >= edge) alpha = 0;
+            else if (blend > 0 && l > edge - blend) alpha = (edge - l) / blend;
+          }
+        }
+        if (spill) {
+          if (keyMode === 'green') g = Math.min(g, Math.max(r, b));
+          else if (keyMode === 'blue') b = Math.min(b, Math.max(r, g));
+        }
+        if (maskOn && alpha > 0) {
+          const px = x + 0.5 - cx, py = y + 0.5 - cy;
+          const rx = px * co + py * si;
+          const ry = -px * si + py * co;
+          let f = 1;
+          if (maskShape === 'rectangle') {
+            if (feather <= 0) {
+              f = (Math.abs(rx) <= hw && Math.abs(ry) <= hh) ? 1 : 0;
+            } else {
+              const fpx = Math.max(0.5, minDim * feather);
+              f = Math.max(0, Math.min(1, Math.min((hw - Math.abs(rx)) / fpx, (hh - Math.abs(ry)) / fpx)));
+            }
+          } else if (maskShape === 'ellipse') {
+            const rho = Math.sqrt((rx / hw) * (rx / hw) + (ry / hh) * (ry / hh));
+            if (feather <= 0) f = rho <= 1 ? 1 : 0;
+            else f = Math.max(0, Math.min(1, (1 - rho) / Math.max(1e-6, feather)));
+          } else if (maskShape === 'linear') {
+            const fw = Math.max(0.75, minDim * Math.max(Number(m.feather) || 0, 1) / 100 * 0.5);
+            f = Math.max(0, Math.min(1, 0.5 - rx / (2 * fw)));
+          }
+          if (m.invert) f = 1 - f;
+          alpha *= f;
+        }
+        if (alpha < 0) alpha = 0;
+        data[i] = r;
+        data[i + 1] = g;
+        data[i + 2] = b;
+        data[i + 3] = Math.round(Math.max(0, Math.min(1, alpha)) * data[i + 3]);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+  function _syncPipPreview() {
+    if (!pipLayer) return;
+    const sel = _tlPipSelection();
+    if (!sel || sel.tr.visible === false) {
+      pipLayer.hidden = true;
+      try { pipVideo.pause(); } catch { /* */ }
+      _stopPipKeyLoop();
+      return;
+    }
+    const c = sel.c;
+    const info = _tlMeta.get(c.output_path);
+    const r = info ? _timelineClipRange(c, info) : null;
+    if (!r) { pipLayer.hidden = true; _stopPipKeyLoop(); return; }
+    pipLayer.hidden = false;
+    _layoutPipLayer();
+    _applyPipDom(_tlNormTransform(c));
+    if (pipVideo.dataset.pipPath !== c.output_path) {
+      pipVideo.dataset.pipPath = c.output_path;
+      pipVideo.src = mediaUrl(c.output_path);
+      pipVideo.load();
+    }
+    const startF = Math.max(0, Math.round(Number(c.start_frame) || 0));
+    const target = (r.effStart + clamp(_tlPlayheadFrame - startF, 0, r.durationFrames)) / FPS;
+    const seek = () => {
+      try {
+        const dur = Number(pipVideo.duration) || target;
+        pipVideo.currentTime = Math.min(target, Math.max(0, dur - 0.001));
+      } catch { /* */ }
+    };
+    if (pipVideo.readyState >= 1) seek();
+    else pipVideo.addEventListener('loadedmetadata', seek, { once: true });
+    try { pipVideo.pause(); } catch { /* */ }
+  }
+  function _syncPipPlayback() {
+    if (!pipLayer || pipLayer.hidden) return;
+    const sel = _tlPipSelection();
+    if (!sel) return;
+    const c = sel.c, info = _tlMeta.get(c.output_path);
+    const r = info ? _timelineClipRange(c, info) : null;
+    if (!r) return;
+    const startF = Math.max(0, Math.round(Number(c.start_frame) || 0));
+    const target = (r.effStart + clamp(_tlPlayheadFrame - startF, 0, r.durationFrames)) / FPS;
+    if (!video.paused) {
+      pipVideo.muted = true;
+      if (Math.abs((Number(pipVideo.currentTime) || 0) - target) > 0.25) {
+        try { pipVideo.currentTime = target; } catch { /* */ }
+      }
+      if (pipVideo.paused) {
+        const p = pipVideo.play();
+        if (p && p.catch) p.catch(() => {});
+      }
+    } else {
+      if (!pipVideo.paused) { try { pipVideo.pause(); } catch { /* */ } }
+      if (Math.abs((Number(pipVideo.currentTime) || 0) - target) > 0.04) {
+        try { pipVideo.currentTime = target; } catch { /* */ }
+      }
+    }
+  }
+  function bindVideoEvents(v) {
+    v.addEventListener('play', () => { if (v === video) playBtn.textContent = '⏸ 暂停预览'; });
+    v.addEventListener('pause', () => { if (v === video) playBtn.textContent = '▶ 预览'; });
+    v.addEventListener('ended', () => {
+      if (v !== video) return;
+      const r = ranges.find(x => x.clip.clip_id === previewClipId);
+      if (!r) return;
+      const next = ranges[r.index + 1];
+      if (next) {
+        switchToNextClip(next);
+      } else {
+        _tlPlayheadFrame = r.tlEnd;
+        updatePlayheadUI(false);
+        playBtn.textContent = '▶ 预览';
+      }
+    });
+  }
+  function setActiveVideo(nextVideo) {
+    if (!nextVideo || nextVideo === video) return;
+    const old = video;
+    nextVideo.classList.remove('tl-prev-buffer');
+    nextVideo.classList.add('tl-prev');
+    nextVideo.removeAttribute('aria-hidden');
+    old.classList.remove('tl-prev');
+    old.classList.add('tl-prev-buffer');
+    old.setAttribute('aria-hidden', 'true');
+    video = nextVideo;
+    spareVideo = old;
+    _tlPreviewVideo = video;
+    try { if (!old.paused) old.pause(); } catch { /* */ }
+  }
+  function preloadVideoFor(r) {
+    const next = r ? ranges[r.index + 1] : null;
+    const token = ++preloadToken;
+    preloadReadyClipId = '';
+    preloadReadyPath = '';
+    if (!next) return;
+    const path = next.clip.output_path;
+    const targetTime = Math.max(0, next.effStart) / FPS;
+    const markReady = () => {
+      if (token !== preloadToken) return;
+      if (spareVideo.dataset.tlPath !== path || spareVideo.readyState < 2) return;
+      preloadReadyClipId = next.clip.clip_id;
+      preloadReadyPath = path;
+    };
+    const seekToStart = () => {
+      if (token !== preloadToken || spareVideo.dataset.tlPath !== path) return;
+      const dur = Number(spareVideo.duration);
+      const target = Number.isFinite(dur) && dur > 0 ? Math.min(targetTime, Math.max(0, dur - 0.001)) : targetTime;
+      if (spareVideo.readyState >= 2 && !spareVideo.seeking
+          && Math.abs((Number(spareVideo.currentTime) || 0) - target) <= 0.02) {
+        markReady();
+        return;
+      }
+      spareVideo.addEventListener('seeked', () => markReady(), { once: true });
+      try { spareVideo.currentTime = target; } catch { /* */ }
+    };
+    if (spareVideo.dataset.tlPath !== path) {
+      spareVideo.dataset.tlPath = path;
+      spareVideo.src = mediaUrl(path);
+      spareVideo.load();
+    }
+    try { spareVideo.pause(); } catch { /* */ }
+    if (spareVideo.readyState >= 1) seekToStart();
+    else spareVideo.addEventListener('loadedmetadata', seekToStart, { once: true });
+  }
+  function switchToNextClip(next) {
+    previewToken += 1;
+    _tlPlayheadFrame = next.tlStart;
+    updatePlayheadUI(false);
+    previewClipId = next.clip.clip_id;
+    prevEmpty.hidden = true;
+    prevLabel.textContent = previewLabelFor(_tlPlayheadFrame, next);
+    const path = next.clip.output_path;
+    const ready = preloadReadyClipId === next.clip.clip_id
+      && preloadReadyPath === path
+      && spareVideo.dataset.tlPath === path
+      && spareVideo.readyState >= 2;
+    if (ready) {
+      setActiveVideo(spareVideo);
+      const p = video.play();
+      if (p && p.catch) p.catch(() => {});
+      preloadVideoFor(next);
+      return;
+    }
+    loadPreviewAt(next.tlStart, { autoplay: true, pause: false });
+  }
+  function previewLabelFor(frame, r) {
+    if (!r) return '';
+    return `${r.index + 1}. ${r.clip.title || _fileNameOf(r.clip.output_path)} · ${_tlFmtTC(frame)}`;
+  }
+  function loadPreviewAt(frame, { autoplay = false, pause = true } = {}) {
+    syncBasePreviewFlags();
+    _tlPlayheadFrame = clamp(Math.round(frame), 0, totalFrames);
+    updatePlayheadUI(false);
+    _syncPipPreview();
+    const r = findRangeAt(_tlPlayheadFrame);
+    if (!r) {
+      previewToken += 1;
+      previewClipId = null;
+      preloadToken += 1;
+      preloadReadyClipId = '';
+      preloadReadyPath = '';
+      pausePreview();
+      for (const v of [video, spareVideo]) {
+        v.removeAttribute('src');
+        v.dataset.tlPath = '';
+        try { v.load(); } catch { /* */ }
+      }
+      prevEmpty.hidden = false;
+      prevLabel.textContent = '';
+      return;
+    }
+    const offset = clamp(_tlPlayheadFrame - r.tlStart, 0, r.durationFrames);
+    const sourceTime = (r.effStart + offset) / FPS;
+    const token = ++previewToken;
+    const seekAndMaybePlay = () => {
+      if (token !== previewToken) return;
+      try {
+        const dur = Number(video.duration) || sourceTime;
+        video.currentTime = Math.min(sourceTime, Math.max(0, dur - 0.001));
+      } catch { /* */ }
+      if (autoplay) {
+        const p = video.play();
+        if (p && p.catch) p.catch(() => {});
+      }
+    };
+    previewClipId = r.clip.clip_id;
+    prevEmpty.hidden = true;
+    prevLabel.textContent = previewLabelFor(_tlPlayheadFrame, r);
+    if (video.dataset.tlPath !== r.clip.output_path) {
+      video.dataset.tlPath = r.clip.output_path;
+      video.src = mediaUrl(r.clip.output_path);
+      video.load();
+      video.addEventListener('loadedmetadata', seekAndMaybePlay, { once: true });
+    } else {
+      if (video.readyState >= 1) seekAndMaybePlay();
+      else video.addEventListener('loadedmetadata', seekAndMaybePlay, { once: true });
+    }
+    if (pause) pausePreview();
+    preloadVideoFor(r);
+  }
+  function updateSelectionUI() {
+    for (const b of track.querySelectorAll('.tl-clip')) {
+      b.classList.toggle('selected', _tlSelectedClipIds.has(b.dataset.tlClip));
+    }
+    for (const b of wrap.querySelectorAll('.tl-extra-clip.selected')) b.classList.remove('selected');
+    _tlSelectedExtra = null;
+    refreshInspector();
+  }
+  function selectClip(id, additive = false) {
+    if (!id || !ranges.some(r => r.clip.clip_id === id)) return;
+    if (additive) {
+      if (_tlSelectedClipIds.has(id)) _tlSelectedClipIds.delete(id);
+      else _tlSelectedClipIds.add(id);
+      _tlSelectionAllowEmpty = _tlSelectedClipIds.size === 0;
+    } else {
+      _tlSelectedClipIds = new Set([id]);
+      _tlSelectionAllowEmpty = false;
+    }
+    if (_tlSelectedClipIds.has(id)) _tlSelectedClipId = id;
+    if (!_tlSelectedClipIds.has(_tlSelectedClipId)) {
+      _tlSelectedClipId = [..._tlSelectedClipIds][0] || '';
+    }
+    updateSelectionUI();
+  }
+  function syncToolMode() {
+    const cut = _tlToolMode === 'cut';
+    wrap.classList.toggle('cut-mode', cut);
+    toolBtn.classList.toggle('active', cut);
+    toolBtn.setAttribute('aria-pressed', cut ? 'true' : 'false');
+    toolBtn.textContent = cut ? '✂ 裁切' : '↖ 选择';
+    toolBtn.title = cut
+      ? '当前：裁切模式。在片段上点击即可切成两段（C）；按 A 返回选择/拖动'
+      : '当前：选择/拖动模式（A）。按 C 切换到裁切模式';
+  }
+  function setToolMode(mode) {
+    const next = mode === 'cut' ? 'cut' : 'select';
+    _tlToolMode = next;
+    syncToolMode();
+  }
+  function previewTick() {
+    if (!wrap.isConnected) return;
+    if (!video.paused && previewClipId) {
+      const r = ranges.find(x => x.clip.clip_id === previewClipId);
+      if (r) {
+        const sourceFrame = (Number(video.currentTime) || 0) * FPS;
+        if (sourceFrame >= r.effEnd - 0.01) {
+          const next = ranges[r.index + 1];
+          if (next) {
+            switchToNextClip(next);
+          } else {
+            _tlPlayheadFrame = r.tlEnd;
+            updatePlayheadUI(false);
+            video.pause();
+          }
+        } else {
+          _tlPlayheadFrame = r.tlStart + Math.max(0, sourceFrame - r.effStart);
+          updatePlayheadUI(true);
+          prevLabel.textContent = previewLabelFor(_tlPlayheadFrame, r);
+        }
+      }
+    }
+    _syncPipPlayback();
+    _tlSyncPreviewAudio();
+    _tlPreviewRaf = requestAnimationFrame(previewTick);
+  }
+  bindVideoEvents(video);
+  bindVideoEvents(spareVideo);
+  function togglePreviewPlay() {
+    syncBasePreviewFlags();
+    if (video.paused) {
+      if (!previewClipId || _tlPlayheadFrame >= totalFrames) loadPreviewAt(0, { pause: false });
+      const p = video.play();
+      if (p && p.catch) p.catch(() => {});
+      _tlSyncPreviewAudio(true);
+    } else {
+      pausePreview();
+    }
+  }
+  playBtn.onclick = togglePreviewPlay;
+  function stepFrame(delta) {
+    pausePreview();
+    loadPreviewAt(clamp(_tlPlayheadFrame + delta, 0, totalFrames), { pause: true });
+  }
+  prevFrameBtn.onclick = () => stepFrame(-1);
+  nextFrameBtn.onclick = () => stepFrame(1);
+  function startPlayheadDrag(e) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const set = (ev) => {
+      loadPreviewAt(frameFromX(ev.clientX, true), { pause: true });
+    };
+    set(e);
+    const up = () => {
+      window.removeEventListener('pointermove', set);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+    };
+    window.addEventListener('pointermove', set, { passive: false });
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  }
+  ruler.addEventListener('pointerdown', startPlayheadDrag);
+  wrap.querySelector('.tl-playhead-grip').addEventListener('pointerdown', startPlayheadDrag);
+  track.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('.tl-clip')) return;
+    if (e.target.closest('.tl-playhead-grip')) return;
+    startPlayheadDrag(e);
+  });
+  function bindClipPointer(block) {
+    block.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const edge = e.target.closest('.tl-trim-handle')?.dataset.tlEdge;
+      const clipId = block.dataset.tlClip;
+      const r = ranges.find(x => x.clip.clip_id === clipId);
+      if (!r) return;
+      if (_tlV1Locked()) {
+        e.preventDefault(); e.stopPropagation();
+        const additiveNow = e.ctrlKey || e.metaKey;
+        selectClip(clipId, additiveNow);
+        if (edge || _tlToolMode === 'cut') toast('V1 已锁定，请先点轨道上的锁图标解锁', 'warn', 3200);
+        else loadPreviewAt(frameFromX(e.clientX, false), { pause: true });
+        return;
+      }
+      if (_tlToolMode === 'cut') {
+        e.preventDefault(); e.stopPropagation();
+        const rect = block.getBoundingClientRect();
+        const frac = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+        const f = r.tlStart + Math.round(frac * r.durationFrames);
+        splitClipAt(f, r);
+        return;
+      }
+      const additive = e.ctrlKey || e.metaKey;
+      selectClip(clipId, additive);
+      if (edge) {
+        e.preventDefault(); e.stopPropagation();
+           const c = r.clip;
+           trimDrag = {
+             c, edge, startX: e.clientX, r, block,
+             before: JSON.stringify(order), changed: false,
+             leftPx: block.offsetLeft, widthPx: block.offsetWidth,
+             curStart: r.effStart, curEnd: r.effEnd,
+           };
+           const onMove = (ev) => {
+             if (!trimDrag) return;
+             ev.preventDefault();
+             const td = trimDrag;
+             const deltaPx = ev.clientX - td.startX;
+             const deltaF = Math.round(deltaPx / px * FPS);
+             let newStart = td.r.effStart, newEnd = td.r.effEnd;
+             if (td.edge === 'left') {
+               newStart = clamp(td.r.effStart + deltaF, 0, td.r.effEnd - 1);
+               if (_tlSnap) {
+                 const snapRadius = 7 / px * FPS;
+                 const edgeTlFrame = td.r.tlStart + (newStart - td.r.effStart);
+                 if (Math.abs(edgeTlFrame - _tlPlayheadFrame) <= snapRadius) {
+                   newStart = clamp(td.r.effStart + (_tlPlayheadFrame - td.r.tlStart), 0, td.r.effEnd - 1);
+                 }
+               }
+               const shiftPx = (newStart - td.r.effStart) / FPS * px;
+               block.style.left = `${(td.leftPx + shiftPx).toFixed(2)}px`;
+               block.style.width = `${Math.max(12, td.widthPx - shiftPx).toFixed(2)}px`;
+             } else {
+               newEnd = clamp(td.r.effEnd + deltaF, td.r.effStart + 1, td.r.totalFrames);
+               if (_tlSnap) {
+                 const snapRadius = 7 / px * FPS;
+                 const edgeTlFrame = td.r.tlStart + (newEnd - td.r.effStart);
+                 if (Math.abs(edgeTlFrame - _tlPlayheadFrame) <= snapRadius) {
+                   newEnd = clamp(td.r.effStart + (_tlPlayheadFrame - td.r.tlStart), td.r.effStart + 1, td.r.totalFrames);
+                 }
+               }
+               const deltaPx2 = (newEnd - td.r.effEnd) / FPS * px;
+               block.style.width = `${Math.max(12, td.widthPx + deltaPx2).toFixed(2)}px`;
+             }
+             td.curStart = newStart;
+             td.curEnd = newEnd;
+             td.changed = newStart !== td.r.effStart || newEnd !== td.r.effEnd;
+           };
+        const up = () => {
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', up);
+          window.removeEventListener('pointercancel', up);
+             const td = trimDrag;
+             trimDrag = null;
+             if (td?.changed) {
+               const c = td.c;
+               c.trim_start = td.curStart / FPS;
+               c.trim_end = td.curEnd >= td.r.totalFrames ? null : td.curEnd / FPS;
+               c.overlap_trim = 'none';
+               c.isNew = false;
+               _tlPushUndo(JSON.parse(td.before));
+               saveProject({ clips: order });
+            if (holder && holder.isConnected) renderClips(holder, true);
+          }
+        };
+        window.addEventListener('pointermove', onMove, { passive: false });
+        window.addEventListener('pointerup', up);
+        window.addEventListener('pointercancel', up);
+        return;
+      }
+      e.preventDefault();
+      blockDrag = { clipId, block, startX: e.clientX, startY: e.clientY, moved: false, insertAt: null, additive };
+      const onMove = (ev) => {
+        if (!blockDrag) return;
+        const bd = blockDrag;
+        if (!bd.moved) {
+          if (Math.hypot(ev.clientX - bd.startX, ev.clientY - bd.startY) < 5) return;
+          bd.moved = true;
+          block.classList.add('dragging');
+        }
+        ev.preventDefault();
+        const hit = _tlLaneUnderPoint(ev.clientX, ev.clientY);
+        if (hit && hit.type !== 'v1') {
+          bd.crossLane = hit;
+          bd.insertAt = null;
+          dropLine.hidden = true;
+          setDropHighlight(hit, hit.type === 'extraAudio');
+          return;
+        }
+        if (bd.crossLane || dropHighlightEl) {
+          bd.crossLane = null;
+          clearDropHighlight();
+        }
+        const others = ranges.filter(x => x.clip.clip_id !== bd.clipId);
+        let ins = others.length;
+        for (let j = 0; j < others.length; j++) {
+          const el = track.querySelector(`.tl-clip[data-tl-clip="${others[j].clip.clip_id}"]`);
+          if (!el) continue;
+          const rect = el.getBoundingClientRect();
+          if (ev.clientX < rect.left + rect.width / 2) { ins = j; break; }
+        }
+        bd.insertAt = ins;
+        const line = ins === 0 ? 0 : (() => {
+          const el = track.querySelector(`.tl-clip[data-tl-clip="${others[ins - 1].clip.clip_id}"]`);
+          return el ? el.offsetLeft + el.offsetWidth : 0;
+        })();
+        dropLine.style.left = `${line}px`;
+        dropLine.hidden = false;
+      };
+      const up = (ev) => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        dropLine.hidden = true;
+        block.classList.remove('dragging');
+        clearDropHighlight();
+        const bd = blockDrag;
+        blockDrag = null;
+        if (!bd) return;
+        if (bd.moved && bd.crossLane) {
+          const lane = bd.crossLane;
+          if (lane.type === 'extraAudio') {
+            toast('视频片段不能放到音频轨；需要只有声音时请先点「分离音频」', 'warn', 4600);
+            return;
+          }
+          if (lane.type === 'extraVideo') {
+            const targetTrack = extraTracks.find(t => t.id === lane.trackId);
+            const rr = ranges.find(r => r.clip.clip_id === bd.clipId);
+            if (!targetTrack || !rr) return;
+            if (targetTrack.locked) { toast(`轨道 ${targetTrack.name || ''} 已锁定，请先解锁`, 'warn', 3600); return; }
+            if (order.length <= 1) { toast('V1 至少需要保留一段视频；可先添加另一段 V1 再移动', 'warn', 4600); return; }
+            const c = rr.clip;
+            const f = Math.max(0, Math.round((ev.clientX - track.getBoundingClientRect().left) / px * FPS));
+            const extraClip = {
+              clip_id: c.clip_id || _newClipId('video'),
+              output_path: c.output_path,
+              title: c.title || _fileNameOf(c.output_path),
+              start_frame: f,
+              trim_start: rr.effStart / FPS,
+              trim_end: rr.effEnd >= rr.totalFrames ? null : rr.effEnd / FPS,
+              volume: 1.0,
+              transform: c.transform && typeof c.transform === 'object'
+                ? JSON.parse(JSON.stringify(c.transform))
+                : { x: 0.5, y: 0.5, w: 1, h: 1, lock: true, fit: 'contain' },
+              source_path: c.source_path || '',
+              audio_detached: !!c.audio_detached,
+              derived_ops: Array.isArray(c.derived_ops) ? [...c.derived_ops] : [],
+            };
+            _tlPushUndo(JSON.parse(JSON.stringify(order)));
+            order.splice(order.findIndex(x => x.clip_id === c.clip_id), 1);
+            targetTrack.clips.push(extraClip);
+            _tlSelectedClipIds = new Set();
+            _tlSelectedClipId = '';
+            _tlSelectionAllowEmpty = true;
+            _tlSelectedExtra = { trackId: targetTrack.id, clipId: extraClip.clip_id };
+            saveProject({ clips: order, settings: st() });
+            if (holder && holder.isConnected) renderClips(holder, true);
+            toast(`已把「${extraClip.title}」移到 ${targetTrack.name || '叠加视频轨'}（从第 ${f} 帧开始）`, 'ok', 3800);
+          }
+          return;
+        }
+        if (bd.moved && bd.insertAt !== null) {
+          const fromId = bd.clipId;
+          const before = JSON.stringify(order);
+          const [moved] = order.splice(order.findIndex(x => x.clip_id === fromId), 1);
+          const others = order.filter(x => x.clip_id !== fromId);
+          order.splice(Math.min(bd.insertAt, order.length), 0, moved);
+          _tlPushUndo(JSON.parse(before));
+          saveProject({ clips: order });
+          if (holder && holder.isConnected) renderClips(holder, true);
+        } else if (!bd.additive) {
+          loadPreviewAt(frameFromX(ev.clientX, true), { pause: true });
+        }
+      };
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+    });
+  }
+  track.querySelectorAll('.tl-clip').forEach(bindClipPointer);
+
+  function selectExtraClip(trackId, clipId) {
+    _tlSelectedClipIds = new Set();
+    _tlSelectedClipId = '';
+    _tlSelectionAllowEmpty = true;
+    _tlSelectedExtra = { trackId, clipId };
+    for (const b of track.querySelectorAll('.tl-clip.selected')) b.classList.remove('selected');
+    for (const b of wrap.querySelectorAll('.tl-extra-clip')) {
+      b.classList.toggle('selected', b.dataset.extraTrack === trackId && b.dataset.extraClip === clipId);
+    }
+    const selTrack = extraTracks.find(t => t.id === trackId);
+    const selClip = selTrack?.clips.find(c => c.clip_id === clipId);
+    if (selClip) {
+      const info = _tlMeta.get(selClip.output_path);
+      const rr = info ? _timelineClipRange(selClip, info) : null;
+      const sf = Math.max(0, Math.round(Number(selClip.start_frame) || 0));
+      if (rr && (_tlPlayheadFrame < sf || _tlPlayheadFrame >= sf + rr.durationFrames)) {
+        _tlPlayheadFrame = clamp(sf, 0, totalFrames);
+        loadPreviewAt(_tlPlayheadFrame, { pause: true });
+      }
+    }
+    refreshInspector();
+  }
+  function bindExtraClip(block) {
+    block.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const trackId = block.dataset.extraTrack;
+      const clipId = block.dataset.extraClip;
+      const tr = extraTracks.find(t => t.id === trackId);
+      const c = tr?.clips.find(x => x.clip_id === clipId);
+      if (!c) return;
+      e.preventDefault(); e.stopPropagation();
+      if (tr.locked) {
+        selectExtraClip(trackId, clipId);
+        toast(`轨道 ${tr.name || ''} 已锁定，请先解锁再编辑`, 'warn', 3200);
+        return;
+      }
+      selectExtraClip(trackId, clipId);
+      const info = _tlMeta.get(c.output_path);
+      const r = info ? _timelineClipRange(c, info) : null;
+      if (!r) return;
+      const edge = e.target.closest('.tl-extra-trim')?.dataset.extraEdge || '';
+      const start = {
+        x: e.clientX, startFrame: Math.max(0, Math.round(Number(c.start_frame) || 0)),
+        effStart: r.effStart, effEnd: r.effEnd, totalFrames: r.totalFrames,
+      };
+      let cur = { start: start.startFrame, effStart: start.effStart, effEnd: start.effEnd };
+      let moved = false;
+      let crossLane = null;
+      const onMove = (ev) => {
+        ev.preventDefault();
+        if (!edge) {
+          const hit = _tlLaneUnderPoint(ev.clientX, ev.clientY);
+          const sameLane = hit && (
+            (hit.type === 'extraVideo' && hit.trackId === trackId)
+            || (hit.type === 'extraAudio' && hit.trackId === trackId)
+          );
+          if (hit && !sameLane) {
+            crossLane = hit;
+            moved = true;
+            block.classList.add('dragging');
+            const good = (tr.kind === 'audio' && hit.type === 'extraAudio')
+              || (tr.kind === 'video' && (hit.type === 'extraVideo' || hit.type === 'v1'));
+            setDropHighlight(hit, !good);
+            return;
+          }
+          if (crossLane) {
+            crossLane = null;
+            clearDropHighlight();
+          }
+        }
+        const d = Math.round((ev.clientX - start.x) / (px / FPS));
+        let ns = start.startFrame, a = start.effStart, b = start.effEnd;
+        if (edge === 'left') {
+          const lo = Math.max(-start.startFrame, -start.effStart);
+          const hi = start.effEnd - start.effStart - 1;
+          const delta = clamp(d, lo, hi);
+          ns = start.startFrame + delta;
+          a = start.effStart + delta;
+        } else if (edge === 'right') {
+          b = clamp(start.effEnd + d, start.effStart + 1, start.totalFrames);
+        } else {
+          ns = clamp(start.startFrame + d, 0, Math.max(0, totalFrames - 1));
+          if (_tlSnap) {
+            const snapRadius = Math.max(1, Math.round(7 / px * FPS));
+            if (Math.abs(ns - _tlPlayheadFrame) <= snapRadius) ns = _tlPlayheadFrame;
+          }
+        }
+        cur = { start: ns, effStart: a, effEnd: b };
+        if (ns !== start.startFrame || a !== start.effStart || b !== start.effEnd) {
+          moved = true;
+          block.classList.add('dragging');
+        }
+        block.style.left = `${(ns / FPS * px).toFixed(2)}px`;
+        if (edge) block.style.width = `${Math.max(12, (b - a) / FPS * px).toFixed(2)}px`;
+      };
+      const up = (ev) => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        clearDropHighlight();
+        block.classList.remove('dragging');
+        if (crossLane) {
+          const lane = crossLane;
+          crossLane = null;
+          const f = Math.max(0, Math.round((ev.clientX - track.getBoundingClientRect().left) / px * FPS));
+          if (tr.kind === 'audio') {
+            if (lane.type !== 'extraAudio') {
+              toast('音频片段只能放到独立音频轨', 'warn', 4200);
+              return;
+            }
+            const targetTrack = extraTracks.find(t => t.id === lane.trackId);
+            if (!targetTrack || targetTrack.id === tr.id) return;
+            if (targetTrack.locked) { toast(`轨道 ${targetTrack.name || ''} 已锁定，请先解锁`, 'warn', 3600); return; }
+            _tlPushUndo(order);
+            const idx = tr.clips.indexOf(c);
+            if (idx >= 0) tr.clips.splice(idx, 1);
+            c.start_frame = f;
+            targetTrack.clips.push(c);
+            _tlSelectedExtra = { trackId: targetTrack.id, clipId: c.clip_id };
+            saveProject({ settings: st() });
+            if (holder && holder.isConnected) renderClips(holder, true);
+            toast(`已把「${c.title || _fileNameOf(c.output_path)}」移到 ${targetTrack.name || '音频轨'}`, 'ok', 3600);
+            return;
+          }
+          if (lane.type === 'v1') {
+            if (_tlV1Locked()) { toast('V1 已锁定，请先解锁', 'warn', 3600); return; }
+            const vclip = {
+              job_id: `ext_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+              clip_id: _newClipId('clip'),
+              output_path: c.output_path,
+              title: c.title || _fileNameOf(c.output_path),
+              isNew: false,
+              trim_start: r.effStart / FPS,
+              trim_end: r.effEnd >= r.totalFrames ? null : r.effEnd / FPS,
+              transition_in: 'none',
+              transition_seconds: 0.4,
+              color_match: true,
+              overlap_frames: RELAY_OVERLAP_DEFAULT,
+              overlap_trim: 'none',
+              seamless: false,
+              source_path: c.source_path || '',
+              audio_detached: !!c.audio_detached,
+              derived_ops: Array.isArray(c.derived_ops) ? [...c.derived_ops] : [],
+            };
+            _tlPushUndo(order);
+            const idx = tr.clips.indexOf(c);
+            if (idx >= 0) tr.clips.splice(idx, 1);
+            insertV1ClipsAtFrame([vclip], f);
+            _tlSelectedExtra = null;
+            _tlSelectedClipIds = new Set([vclip.clip_id]);
+            _tlSelectedClipId = vclip.clip_id;
+            _tlSelectionAllowEmpty = false;
+            _tlPlayheadFrame = clamp(Math.round(f), 0, totalFrames);
+            saveProject({ clips: order, settings: st() });
+            if (holder && holder.isConnected) renderClips(holder, true);
+            toast(`已把「${vclip.title}」移到 V1，从 ${_tlFmtTC(f)} 开始`, 'ok', 3800);
+            return;
+          }
+          if (lane.type === 'extraVideo') {
+            const targetTrack = extraTracks.find(t => t.id === lane.trackId);
+            if (!targetTrack || targetTrack.id === tr.id) return;
+            if (targetTrack.locked) { toast(`轨道 ${targetTrack.name || ''} 已锁定，请先解锁`, 'warn', 3600); return; }
+            _tlPushUndo(order);
+            const idx = tr.clips.indexOf(c);
+            if (idx >= 0) tr.clips.splice(idx, 1);
+            c.start_frame = f;
+            targetTrack.clips.push(c);
+            _tlSelectedExtra = { trackId: targetTrack.id, clipId: c.clip_id };
+            saveProject({ settings: st() });
+            if (holder && holder.isConnected) renderClips(holder, true);
+            toast(`已把「${c.title || _fileNameOf(c.output_path)}」移到 ${targetTrack.name || '叠加视频轨'}`, 'ok', 3600);
+            return;
+          }
+          toast('视频片段不能放到音频轨；需要只有声音时请先分离音频', 'warn', 4400);
+          return;
+        }
+        if (!moved) return;
+        if (cur.start === start.startFrame && cur.effStart === start.effStart && cur.effEnd === start.effEnd) return;
+        _tlPushUndo(order);
+        c.start_frame = Math.max(0, cur.start);
+        if (edge) {
+          c.trim_start = cur.effStart / FPS;
+          c.trim_end = cur.effEnd >= start.totalFrames ? null : cur.effEnd / FPS;
+        }
+        saveProject({ settings: st() });
+        if (holder && holder.isConnected) renderClips(holder, true);
+      };
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+    });
+  }
+  function addExtraTrack(kind, snapshot = true, rerender = true) {
+    if (snapshot) _tlPushUndo(order);
+    const tracks = _tlExtraTracks();
+    const used = new Set(tracks.filter(t => t.kind === kind)
+      .map(t => Number((String(t.name || '').match(/(\d+)$/) || [])[1]) || 0));
+    let n = 2;
+    while (used.has(n)) n += 1;
+    const id = `trk_${kind}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    const track = { id, kind, name: `${kind === 'video' ? 'V' : 'A'}${n}`, clips: [] };
+    tracks.push(track);
+    saveProject({ settings: st() });
+    if (rerender && holder && holder.isConnected) renderClips(holder, true);
+    return track;
+  }
+  function ensureAudioExtraTrack(rerender = true) {
+    return extraTracks.find(t => t.kind === 'audio') || addExtraTrack('audio', false, rerender);
+  }
+  async function handleTimelineDrop(e) {
+    const files = [...(e.dataTransfer?.files || [])];
+    if (!files.length) return;
+    e.preventDefault(); e.stopPropagation();
+    wrap.classList.remove('tl-drop-files');
+    const lane = e.target.closest?.('.tl-extra-video-track, .tl-extra-audio-track, .tl-track');
+    const trackRect = track.getBoundingClientRect();
+    const dropFrame = clamp(Math.round((e.clientX - trackRect.left) / px * FPS), 0, totalFrames);
+    const extraTrackId = lane?.closest('.tl-extra-track')?.dataset.extraTrack || '';
+    const extraTrack = extraTrackId ? extraTracks.find(t => t.id === extraTrackId) : null;
+    const onExtraVideo = !!lane?.classList.contains('tl-extra-video-track');
+    const onExtraAudio = !!lane?.classList.contains('tl-extra-audio-track');
+    if (extraTrack && extraTrack.locked) {
+      toast(`轨道 ${extraTrack.name || ''} 已锁定，请先解锁再导入`, 'warn', 3600);
+      return;
+    }
+    if (!extraTrack && lane?.classList.contains('tl-track') && _tlV1Locked()) {
+      toast('V1 已锁定，请先解锁再导入', 'warn', 3600);
+      return;
+    }
+    toast(`正在导入 ${files.length} 个素材…`, 'info', 2600);
+    const v1Clips = [];
+    const trackAdds = [];
+    for (const file of files) {
+      const item = await _tlImportDroppedMedia(file);
+      if (!item) continue;
+      if (item.kind === 'audio') {
+        if (onExtraVideo) {
+          toast('音频请拖到独立音频轨，或直接拖到时间线空白处/ V1 区域', 'warn', 4200);
+          continue;
+        }
+        let target = onExtraAudio && extraTrack?.kind === 'audio' ? extraTrack : null;
+        if (!target) target = extraTracks.find(t => t.kind === 'audio') || null;
+        trackAdds.push({ trackObj: target, item });
+      } else {
+        if (onExtraAudio) {
+          toast('视频/图片请拖到 V1 或叠加视频轨', 'warn', 4200);
+          continue;
+        }
+        if (onExtraVideo && extraTrack?.kind === 'video') {
+          trackAdds.push({ trackObj: extraTrack, item });
+        } else {
+          v1Clips.push({
+            job_id: `ext_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+            clip_id: null,
+            output_path: item.path,
+            title: item.title,
+            isNew: false,
+            trim_start: 0, trim_end: null,
+            transition_in: 'none', transition_seconds: 0.4,
+            color_match: true,
+            overlap_frames: RELAY_OVERLAP_DEFAULT,
+            overlap_trim: 'none',
+            seamless: false,
+          });
+        }
+      }
+    }
+    if (!v1Clips.length && !trackAdds.length) return;
+    _tlPushUndo(order);
+    if (trackAdds.some(a => !a.trackObj)) {
+      const audioTarget = addExtraTrack('audio', false, false);
+      for (const a of trackAdds) if (!a.trackObj) a.trackObj = audioTarget;
+    }
+    const nextFrameByTrack = new Map();
+    for (const add of trackAdds) {
+      const { trackObj, item } = add;
+      const baseFrame = nextFrameByTrack.has(trackObj.id) ? nextFrameByTrack.get(trackObj.id) : dropFrame;
+      const startFrame = clamp(baseFrame, 0, Math.max(0, totalFrames - 1));
+      if (trackObj.kind === 'audio') {
+        trackObj.clips.push({
+          clip_id: _newClipId('audio'), output_path: item.path, title: item.title,
+          start_frame: startFrame, trim_start: 0, trim_end: null, volume: 1.0,
+        });
+      } else {
+        trackObj.clips.push({
+          clip_id: _newClipId('video'), output_path: item.path, title: item.title,
+          start_frame: startFrame, trim_start: 0, trim_end: null,
+        });
+      }
+      nextFrameByTrack.set(trackObj.id, startFrame + item.durationFrames);
+    }
+    if (v1Clips.length) insertV1ClipsAtFrame(v1Clips, dropFrame);
+    saveProject({ clips: order, settings: st() });
+    if (holder && holder.isConnected) renderClips(holder, true);
+    toast(`已导入 ${v1Clips.length + trackAdds.length} 个片段到时间线`, 'ok', 3400);
+  }
+  function laneElementFor(key) {
+    if (key === 'v1') return track;
+    return [...wrap.querySelectorAll('.tl-extra-track')].find(el => el.dataset.extraTrack === key) || null;
+  }
+  function openTrackFilePicker(key, importKind) {
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.multiple = true;
+    inp.accept = importKind === 'audio' ? 'audio/*' : 'video/*,image/*';
+    inp.style.display = 'none';
+    inp.addEventListener('cancel', () => inp.remove());
+    inp.onchange = () => {
+      const files = [...(inp.files || [])];
+      inp.remove();
+      if (!files.length) return;
+      const lane = laneElementFor(key);
+      if (!lane) { toast('轨道已不存在，请刷新时间线', 'warn', 3200); return; }
+      const dt = new DataTransfer();
+      for (const f of files) dt.items.add(f);
+      const tr = track.getBoundingClientRect();
+      const lr = lane.getBoundingClientRect();
+      lane.dispatchEvent(new DragEvent('drop', {
+        bubbles: true, cancelable: true, dataTransfer: dt,
+        clientX: tr.left + (_tlPlayheadFrame / FPS) * px,
+        clientY: lr.top + lr.height / 2,
+      }));
+    };
+    document.body.appendChild(inp);
+    inp.click();
+  }
+  function deleteExtraTrack(key) {
+    const tracks = _tlExtraTracks();
+    const idx = tracks.findIndex(t => t.id === key);
+    if (idx < 0) return false;
+    const tr = tracks[idx];
+    if (tr.locked) { toast(`轨道 ${tr.name || ''} 已锁定，请先解锁再删除`, 'warn', 3600); return false; }
+    const count = (tr.clips || []).length;
+    if (count && !confirm(`删除轨道「${tr.name || '未命名'}」及其中的 ${count} 个片段？不会删除任何源文件，可撤销。`)) return false;
+    _tlPushUndo(order);
+    if (_tlSelectedExtra?.trackId === key) _tlSelectedExtra = null;
+    tracks.splice(idx, 1);
+    saveProject({ settings: st() });
+    if (holder && holder.isConnected) renderClips(holder, true);
+    toast(`已删除轨道 ${tr.name || ''}${count ? `（${count} 个片段）` : ''}；源文件未删除`, 'ok', 3600);
+    return true;
+  }
+  wrap.querySelectorAll('.tl-extra-clip').forEach(bindExtraClip);
+  wrap.querySelectorAll('.tl-extra-track').forEach(lane => {
+    lane.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest('.tl-extra-clip')) return;
+      startPlayheadDrag(e);
+    });
+  });
+
+  function splitClipAt(frame, range) {
+    if (_tlV1Locked()) { toast('V1 已锁定，请先解锁再切割', 'warn', 3000); return false; }
+    const f = clamp(Math.round(frame), 0, totalFrames);
+    const r = range || ranges.find(x => f > x.tlStart && f < x.tlEnd);
+    if (!r) { toast('播放头没有落在片段内部，先把播放头放到要切割的位置', 'warn', 3600); return false; }
+    const c = r.clip;
+    const splitSrc = r.effStart + (f - r.tlStart);
+    if (splitSrc <= r.effStart || splitSrc >= r.effEnd) { toast('切割位置太靠近片段边缘', 'warn', 3200); return false; }
+    _tlPushUndo(order);
+    const right = JSON.parse(JSON.stringify(c));
+    right.clip_id = _newClipId(c.job_id || 'clip');
+    right.trim_start = splitSrc / FPS;
+    right.trim_end = r.effEnd / FPS;
+    right.overlap_trim = 'none';
+    right.transition_in = 'none';
+    c.trim_start = r.effStart / FPS;
+    c.trim_end = splitSrc / FPS;
+    c.overlap_trim = 'none';
+    order.splice(r.index + 1, 0, right);
+    _tlSelectedClipIds = new Set([right.clip_id]);
+    _tlSelectedClipId = right.clip_id;
+    _tlSelectionAllowEmpty = false;
+    _tlPlayheadFrame = f;
+    saveProject({ clips: order });
+    if (holder && holder.isConnected) renderClips(holder, true);
+    toast(`已在 ${_tlFmtTC(f)} 切割片段；源文件不会被修改`, 'ok', 3600);
+    return true;
+  }
+  function splitAtPlayhead() {
+    splitClipAt(_tlPlayheadFrame);
+  }
+  splitBtn.onclick = splitAtPlayhead;
+  function _removeTimelineRanges(picked) {
+    for (const r of picked) {
+      const idx = order.indexOf(r.clip);
+      if (idx >= 0) order.splice(idx, 1);
+      const c = r.clip;
+      if (c.job_id && !String(c.job_id).startsWith('ext_')) {
+        const seen = st().seen_jobs ||= [];
+        if (!seen.includes(c.job_id)) seen.push(c.job_id);
+      }
+    }
+    _tlSelectedClipIds = new Set();
+    _tlSelectedClipId = '';
+    _tlSelectionAllowEmpty = false;
+  }
+  function deleteSelectedClips(confirmDelete = true) {
+    const picked = selectedRanges();
+    if (!picked.length && _tlSelectedExtra) {
+      const sel = _tlSelectedExtra;
+      const tr = extraTracks.find(t => t.id === sel.trackId);
+      const idx = tr ? tr.clips.findIndex(c => c.clip_id === sel.clipId) : -1;
+      if (idx >= 0) {
+        if (tr.locked) { toast(`轨道 ${tr.name || ''} 已锁定，请先解锁再删除片段`, 'warn', 3600); return false; }
+        if (confirmDelete && !confirm('从时间线移除这个叠加/音频片段？不会删除源文件。')) return false;
+        _tlPushUndo(order);
+        tr.clips.splice(idx, 1);
+        _tlSelectedExtra = null;
+        saveProject({ settings: st(), clips: order });
+        if (holder && holder.isConnected) renderClips(holder, true);
+        return true;
+      }
+    }
+    if (!picked.length) { toast('先选择要删除的片段', 'warn', 3000); return false; }
+    if (_tlV1Locked()) { toast('V1 已锁定，请先解锁再删除片段', 'warn', 3200); return false; }
+    if (confirmDelete) {
+      const only = picked.length === 1 ? picked[0].clip : null;
+      const message = only
+        ? `从时间线移除「${only.title || _fileNameOf(only.output_path)}」？不会删除源视频文件。`
+        : `从时间线移除选中的 ${picked.length} 个片段？不会删除任何源视频文件。`;
+      if (!confirm(message)) return false;
+    }
+    _tlPushUndo(order);
+    _removeTimelineRanges(picked);
+    saveProject({ clips: order });
+    if (holder && holder.isConnected) renderClips(holder, true);
+    return true;
+  }
+  function selectedVideoTargets() {
+    const out = [];
+    for (const r of selectedRanges()) {
+      const info = _tlMeta.get(r.clip.output_path);
+      if (info && info.width && info.fps) out.push({ clip: r.clip, range: r, track: null });
+    }
+    if (!out.length && _tlSelectedExtra) {
+      const tr = extraTracks.find(t => t.id === _tlSelectedExtra.trackId);
+      const c = tr?.clips.find(x => x.clip_id === _tlSelectedExtra.clipId);
+      const info = c ? _tlMeta.get(c.output_path) : null;
+      const r = info ? _timelineClipRange(c, info) : null;
+      if (tr?.kind === 'video' && c && r && info?.width) out.push({ clip: c, range: r, track: tr });
+    }
+    return out;
+  }
+  async function deriveSelectedVideo(op) {
+    if (deriveBusy) return;
+    const targets = selectedVideoTargets();
+    if (!targets.length) { toast('请先选择要处理的视频片段', 'warn', 3000); return; }
+    if (targets.some(t => !t.track && _tlV1Locked())) { toast('V1 已锁定，请先解锁', 'warn', 3000); return; }
+    if (targets.some(t => t.track?.locked)) { toast('目标轨道已锁定，请先解锁', 'warn', 3000); return; }
+    deriveBusy = true;
+    const label = op === 'mirror' ? '镜像' : '倒放';
+    try {
+      const results = [];
+      for (const t of targets) {
+        const body = { path: t.clip.output_path, project_id: pid, operation: op };
+        if (op === 'reverse') {
+          body.trim_start = t.range.effStart / FPS;
+          body.trim_end = t.range.effEnd / FPS;
+        }
+        const res = await api.clipDerive(body);
+        const newInfo = await api.probeVideo(res.path, FPS).catch(() => null);
+        if (!newInfo || newInfo.error) throw new Error('派生文件的视频信息无法读取');
+        results.push({ t, res, newInfo });
+      }
+      _tlPushUndo(order);
+      for (const { t, res, newInfo } of results) {
+        const c = t.clip;
+        if (!c.source_path) c.source_path = c.output_path;
+        c.output_path = res.path;
+        _tlMeta.set(res.path, newInfo);
+        c.isNew = false;
+        delete c.adjust;
+        delete c.adjust_meta;
+        delete c.adjust_baked;
+        c.derived_ops = [...new Set([...(Array.isArray(c.derived_ops) ? c.derived_ops : []), op])];
+        if (op === 'reverse') {
+          c.trim_start = 0;
+          c.trim_end = null;
+          c.overlap_trim = 'none';
+        }
+      }
+      saveProject({ clips: order, settings: st() });
+      if (holder && holder.isConnected) renderClips(holder, true);
+      toast(`已${label} ${results.length} 个片段（已生成派生文件，原文件未修改）`, 'ok', 4200);
+    } catch (e) {
+      toast(`${label}失败：${e.message}`, 'err', 6200);
+    } finally {
+      deriveBusy = false;
+    }
+  }
+  async function freezeAtPlayhead() {
+    if (deriveBusy) return;
+    if (_tlV1Locked()) { toast('V1 已锁定，请先解锁再定格', 'warn', 3000); return; }
+    if (!ranges.length) { toast('时间线上还没有 V1 视频片段', 'warn', 3000); return; }
+    const f = clamp(Math.round(_tlPlayheadFrame), 0, totalFrames);
+    const r = findRangeAt(f);
+    if (!r) { toast('播放头没有落在 V1 片段上', 'warn', 3000); return; }
+    const info = _tlMeta.get(r.clip.output_path);
+    if (!info || !info.width) { toast('当前片段没有视频画面，无法定格', 'warn', 3200); return; }
+    const sourceTime = Math.max(0, (r.effStart + Math.max(0, Math.min(r.durationFrames, f - r.tlStart))) / FPS);
+    deriveBusy = true;
+    try {
+      const res = await api.clipDerive({
+        path: r.clip.output_path, project_id: pid, operation: 'freeze',
+        time: sourceTime, duration: 3, fps: FPS,
+      });
+      const newInfo = await api.probeVideo(res.path, FPS).catch(() => null);
+      if (!newInfo || newInfo.error) throw new Error('定格视频信息无法读取');
+      _tlMeta.set(res.path, newInfo);
+      _tlPushUndo(order);
+      const clip = {
+        job_id: r.clip.job_id || '', clip_id: _newClipId('clip'), output_path: res.path,
+        title: `定格 · ${r.clip.title || _fileNameOf(r.clip.output_path)}`, isNew: false,
+        trim_start: 0, trim_end: null, transition_in: 'none', transition_seconds: 0.4,
+        color_match: false, overlap_frames: RELAY_OVERLAP_DEFAULT, overlap_trim: 'none', seamless: false,
+        source_path: r.clip.source_path || r.clip.output_path, derived_ops: ['freeze'],
+      };
+      insertV1ClipsAtFrame([clip], f);
+      _tlSelectedClipIds = new Set([clip.clip_id]);
+      _tlSelectedClipId = clip.clip_id;
+      _tlSelectionAllowEmpty = false;
+      _tlPlayheadFrame = f;
+      saveProject({ clips: order, settings: st() });
+      if (holder && holder.isConnected) renderClips(holder, true);
+      toast(`已在 ${_tlFmtTC(f)} 插入 3 秒定格画面；原视频未改动`, 'ok', 4200);
+    } catch (e) {
+      toast(`定格失败：${e.message}`, 'err', 6200);
+    } finally {
+      deriveBusy = false;
+    }
+  }
+  async function detachSelectedAudio() {
+    if (deriveBusy) return;
+    if (_tlV1Locked()) { toast('V1 已锁定，请先解锁再分离音频', 'warn', 3000); return; }
+    const picked = selectedRanges();
+    if (picked.length !== 1) { toast('请先在 V1 上只选中一个片段，再点「分离音频」', 'warn', 3600); return; }
+    const r = picked[0], c = r.clip;
+    if (c.audio_detached) { toast('这个片段的音频已经分离过了', 'warn', 3200); return; }
+    const info = _tlMeta.get(c.output_path);
+    if (!info || info.error) { toast('无法读取片段信息', 'warn', 3200); return; }
+    if (!info.has_audio) { toast('这个片段没有音频可分离', 'warn', 3200); return; }
+    deriveBusy = true;
+    try {
+      const res = await api.clipDerive({ path: c.output_path, project_id: pid, operation: 'strip_audio' });
+      const newInfo = await api.probeVideo(res.path, FPS).catch(() => null);
+      if (!newInfo || newInfo.error) throw new Error('静音视频文件信息无法读取');
+      _tlPushUndo(order);
+      const audioSource = c.output_path;
+      if (!c.source_path) c.source_path = audioSource;
+      c.output_path = res.path;
+      c.audio_detached = true;
+      c.isNew = false;
+      delete c.adjust;
+      delete c.adjust_meta;
+      delete c.adjust_baked;
+      _tlMeta.set(res.path, newInfo);
+      const track = extraTracks.find(t => t.kind === 'audio') || addExtraTrack('audio', false, false);
+      track.clips.push({
+        clip_id: _newClipId('audio'), output_path: audioSource,
+        title: `${c.title || _fileNameOf(audioSource)} · 音频`,
+        start_frame: r.tlStart,
+        trim_start: r.effStart / FPS,
+        trim_end: r.effEnd >= r.totalFrames ? null : r.effEnd / FPS,
+        volume: 1.0,
+        detached_from: c.clip_id,
+      });
+      saveProject({ clips: order, settings: st() });
+      if (holder && holder.isConnected) renderClips(holder, true);
+      toast('已把音频分离到独立音频轨；V1 片段使用静音视频文件，删除或编辑音频不会影响画面', 'ok', 6500);
+    } catch (e) {
+      toast(`音频分离失败：${e.message}`, 'err', 6200);
+    } finally {
+      deriveBusy = false;
+    }
+  }
+  function copySelectedClips() {
+    const picked = selectedRanges();
+    if (!picked.length) { toast('先选择要复制的片段', 'warn', 3000); return false; }
+    _tlClipboard = picked.map(r => JSON.parse(JSON.stringify(r.clip)));
+    toast(`已复制 ${picked.length} 个片段`, 'ok', 2400);
+    return true;
+  }
+  function cutSelectedClips() {
+    if (_tlV1Locked()) { toast('V1 已锁定，请先解锁再剪切', 'warn', 3000); return false; }
+    const picked = selectedRanges();
+    if (!picked.length) { toast('先选择要剪切的片段', 'warn', 3000); return false; }
+    _tlClipboard = picked.map(r => JSON.parse(JSON.stringify(r.clip)));
+    _tlPushUndo(order);
+    _removeTimelineRanges(picked);
+    saveProject({ clips: order });
+    if (holder && holder.isConnected) renderClips(holder, true);
+    toast(`已剪切 ${picked.length} 个片段`, 'ok', 2600);
+    return true;
+  }
+  function insertV1ClipsAtFrame(newClips, frame) {
+    if (!newClips.length) return;
+    if (_tlV1Locked()) { toast('V1 已锁定，请先解锁再插入片段', 'warn', 3200); return; }
+    const f = clamp(Math.round(frame), 0, totalFrames);
+    let insertAt = order.length;
+    if (f <= 0) {
+      insertAt = 0;
+    } else if (f >= totalFrames) {
+      insertAt = order.length;
+    } else {
+      const inside = ranges.find(x => f > x.tlStart && f < x.tlEnd);
+      if (inside) {
+        const c = inside.clip;
+        const splitSrc = inside.effStart + (f - inside.tlStart);
+        if (splitSrc > inside.effStart && splitSrc < inside.effEnd) {
+          const right = JSON.parse(JSON.stringify(c));
+          right.clip_id = _newClipId(c.job_id || 'clip');
+          right.trim_start = splitSrc / FPS;
+          right.trim_end = inside.effEnd / FPS;
+          right.overlap_trim = 'none';
+          right.transition_in = 'none';
+          c.trim_start = inside.effStart / FPS;
+          c.trim_end = splitSrc / FPS;
+          c.overlap_trim = 'none';
+          insertAt = inside.index + 1;
+          order.splice(insertAt, 0, right);
+        }
+      } else {
+        const at = ranges.find(x => f === x.tlStart);
+        insertAt = at ? at.index : order.length;
+      }
+    }
+    order.splice(insertAt, 0, ...newClips);
+  }
+  function pasteClipsAtPlayhead() {
+    if (!_tlClipboard.length) { toast('时间线剪贴板为空', 'warn', 2800); return false; }
+    if (_tlV1Locked()) { toast('V1 已锁定，请先解锁再粘贴', 'warn', 3000); return false; }
+    const f = clamp(Math.round(_tlPlayheadFrame), 0, totalFrames);
+    const inserts = _tlClipboard.map(c => {
+      const copy = JSON.parse(JSON.stringify(c));
+      copy.clip_id = _newClipId(copy.job_id || 'clip');
+      copy.isNew = false;
+      return copy;
+    });
+    _tlPushUndo(order);
+    insertV1ClipsAtFrame(inserts, f);
+    _tlSelectedClipIds = new Set(inserts.map(c => c.clip_id));
+    _tlSelectedClipId = inserts[inserts.length - 1]?.clip_id || '';
+    _tlSelectionAllowEmpty = false;
+    _tlPlayheadFrame = f;
+    saveProject({ clips: order });
+    if (holder && holder.isConnected) renderClips(holder, true);
+    toast(`已在播放头位置粘贴 ${inserts.length} 个片段`, 'ok', 3200);
+    return true;
+  }
+  delBtn.onclick = () => deleteSelectedClips(true);
+  if (copyBtn) copyBtn.onclick = () => copySelectedClips();
+  if (cutBtn) cutBtn.onclick = () => cutSelectedClips();
+  if (pasteBtn) pasteBtn.onclick = () => pasteClipsAtPlayhead();
+  if (mirrorBtn) mirrorBtn.onclick = () => deriveSelectedVideo('mirror');
+  if (reverseBtn) reverseBtn.onclick = () => deriveSelectedVideo('reverse');
+  if (freezeBtn) freezeBtn.onclick = () => freezeAtPlayhead();
+  if (detachAudioBtn) detachAudioBtn.onclick = () => detachSelectedAudio();
+  undoBtn.onclick = () => _tlUndoClips(holder);
+  redoBtn.onclick = () => _tlRedoClips(holder);
+  snapCb.onchange = () => { _tlSnap = snapCb.checked; };
+  function setZoom(next, rerender = true) {
+    _tlPxPerSec = clamp(Number(next) || _tlPxPerSec, TL_ZOOM_MIN, TL_ZOOM_MAX);
+    const viewW = scrollEl.clientWidth || 0;
+    const totalW = Math.max(240, totalSec * _tlPxPerSec + 24);
+    const playheadX = _tlPlayheadFrame / FPS * _tlPxPerSec;
+    // 缩放时保持播放头所在的帧不变，并让它在时间线视口里尽可能居中；
+    // 到素材开头/结尾无法继续居中时，滚动范围会自动夹住。
+    _tlScrollLeft = clamp(playheadX - viewW / 2, 0, Math.max(0, totalW - viewW));
+    if (rerender && holder && holder.isConnected) renderClips(holder, true);
+    else {
+      scrollEl.scrollLeft = _tlScrollLeft;
+      updatePlayheadUI(false);
+    }
+  }
+  zoomRange.onchange = () => setZoom(zoomRange.value);
+  wrap.querySelector('.tl-zoom-in').onclick = () => setZoom(_tlPxPerSec * 1.25);
+  wrap.querySelector('.tl-zoom-out').onclick = () => setZoom(_tlPxPerSec / 1.25);
+  wrap.querySelector('.tl-zoom-fit').onclick = () => {
+    const avail = Math.max(200, (scrollEl.clientWidth || 700) - 16);
+    setZoom(totalSec > 0 ? avail / totalSec : 90);
+  };
+  scrollEl.addEventListener('wheel', (e) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    setZoom(_tlPxPerSec * (e.deltaY < 0 ? 1.2 : 1 / 1.2));
+  }, { passive: false });
+  scrollEl.addEventListener('scroll', () => { _tlScrollLeft = scrollEl.scrollLeft; });
+  let toolHover = false;
+  wrap.addEventListener('pointerenter', () => { toolHover = true; });
+  wrap.addEventListener('pointerleave', () => { toolHover = false; });
+  wrap.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('input, textarea, select, button, a, [contenteditable="true"]')) return;
+    try { wrap.focus({ preventScroll: true }); } catch { /* */ }
+  }, true);
+  toolBtn.onclick = () => setToolMode(_tlToolMode === 'cut' ? 'select' : 'cut');
+  if (addVTrackBtn) addVTrackBtn.onclick = () => addExtraTrack('video');
+  if (addATrackBtn) addATrackBtn.onclick = () => addExtraTrack('audio');
+  wrap.querySelectorAll('.tl-track-delete').forEach(btn => {
+    btn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); deleteExtraTrack(btn.dataset.laneKey); };
+  });
+  wrap.querySelectorAll('.tl-track-import').forEach(btn => {
+    btn.onclick = (e) => {
+      e.preventDefault(); e.stopPropagation();
+      openTrackFilePicker(btn.dataset.laneKey, btn.dataset.importKind || 'video');
+    };
+  });
+  wrap.querySelectorAll('.tl-tlock, .tl-tvis, .tl-tmute').forEach(btn => {
+    btn.onclick = (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const flag = btn.classList.contains('tl-tlock') ? 'locked'
+        : btn.classList.contains('tl-tvis') ? 'visible' : 'muted';
+      if (_tlToggleLaneFlag(btn.dataset.laneKey, flag) && holder && holder.isConnected) renderClips(holder, true);
+    };
+  });
+  if (bodyResize && bodyEl) {
+    bodyResize.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault(); e.stopPropagation();
+      const startY = e.clientY;
+      const startH = bodyEl.getBoundingClientRect().height;
+      const move = (ev) => {
+        ev.preventDefault();
+        const h = clamp(startH + ev.clientY - startY, 190, naturalBodyHeight);
+        bodyEl.style.height = `${Math.round(h)}px`;
+      };
+      const up = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        const h = Math.round(bodyEl.getBoundingClientRect().height);
+        st().tl_body_height = h;
+        saveProject({ settings: st() });
+      };
+      window.addEventListener('pointermove', move, { passive: false });
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+    });
+  }
+  if (markerBtn) markerBtn.onclick = () => {
+    const f = clamp(Math.round(_tlPlayheadFrame), 0, totalFrames);
+    const marks = _tlMarkers();
+    const at = marks.indexOf(f);
+    if (at >= 0) marks.splice(at, 1); else marks.push(f);
+    saveProject({ settings: st() });
+    if (holder && holder.isConnected) renderClips(holder, true);
+    toast(at >= 0 ? `已移除 ${_tlFmtTC(f)} 的标记点` : `已在 ${_tlFmtTC(f)} 添加标记点`, 'ok', 2600);
+  };
+  wrap.querySelectorAll('.tl-ruler-marker').forEach(el => {
+    const f = Number(el.dataset.markerFrame);
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault(); e.stopPropagation();
+      loadPreviewAt(f, { pause: true });
+    });
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      const marks = _tlMarkers();
+      const at = marks.indexOf(f);
+      if (at >= 0) marks.splice(at, 1);
+      saveProject({ settings: st() });
+      if (holder && holder.isConnected) renderClips(holder, true);
+      toast('标记点已删除', 'ok', 2200);
+    });
+  });
+  if (exactPreviewBtn) exactPreviewBtn.onclick = async () => {
+    if (!order.length) { toast('时间线上还没有片段', 'warn', 3000); return; }
+    if (exactPreviewBtn.disabled) return;
+    exactPreviewBtn.disabled = true;
+    const oldText = exactPreviewBtn.textContent;
+    exactPreviewBtn.textContent = '⏳ 精确预览排队中…';
+    try {
+      const params = _tlBuildMergeParams(order);
+      params.project_id = pid;
+      saveProject({ settings: st(), clips: order });
+      await flushSave();
+      if (_saveState === 'error') { toast('当前设置尚未保存，已取消精确预览', 'err', 7000); return; }
+      const job = await api.createJob({ type: 'preview', title: `${proj.name} · 精确预览`, params });
+      jobs.unshift(job);
+      let cur = job;
+      for (;;) {
+        if (!wrap.isConnected) return;
+        await new Promise(r => setTimeout(r, 650));
+        const fresh = await api.getJob(job.id).catch(() => null);
+        if (!fresh) break;
+        cur = fresh;
+        if (cur.status === 'queued') exactPreviewBtn.textContent = '⏳ 精确预览排队中…';
+        else if (cur.status === 'running') exactPreviewBtn.textContent = `⏳ 精确预览 ${Math.round((Number(cur.progress) || 0) * 100)}%`;
+        if (['done', 'failed', 'cancelled'].includes(cur.status)) break;
+      }
+      if (cur.status === 'done' && cur.output_path) {
+        _openExactPreviewModal(cur);
+        toast('精确预览已生成', 'ok', 3600);
+      } else {
+        toast(`精确预览失败：${cur.error || cur.status}`, 'err', 7000);
+      }
+    } catch (e) {
+      toast(`精确预览提交失败：${e.message}`, 'err', 7000);
+    } finally {
+      exactPreviewBtn.disabled = false;
+      exactPreviewBtn.textContent = oldText;
+    }
+  };
+  const TL_DROP_HAS_FILES = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  wrap.addEventListener('dragover', (e) => {
+    if (!TL_DROP_HAS_FILES(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    wrap.classList.add('tl-drop-files');
+  });
+  wrap.addEventListener('dragleave', (e) => {
+    if (e.relatedTarget && wrap.contains(e.relatedTarget)) return;
+    wrap.classList.remove('tl-drop-files');
+  });
+  wrap.addEventListener('drop', (e) => { handleTimelineDrop(e); });
+  syncToolMode();
+  _tlToolCtx = {
+    wrap,
+    hover: () => toolHover || wrap.matches(':hover'),
+    setMode: setToolMode,
+    togglePlay: togglePreviewPlay,
+    undo: () => _tlUndoClips(holder),
+    redo: () => _tlRedoClips(holder),
+    copy: copySelectedClips,
+    cut: cutSelectedClips,
+    paste: pasteClipsAtPlayhead,
+    deleteSelected: () => deleteSelectedClips(false),
+  };
+  adjTabs.forEach(btn => {
+    btn.addEventListener('click', () => {
+      _tlInspectorTab = btn.dataset.adjTab || 'info';
+      refreshAdjustPanel();
+    });
+  });
+  _tlBuildPreviewAudios();
+  refreshInspector();
+  refreshHistory();
+  updatePlayheadUI(false);
+  requestAnimationFrame(() => {
+    if (!wrap.isConnected) return;
+    scrollEl.scrollLeft = _tlScrollLeft;
+    loadPreviewAt(_tlPlayheadFrame, { pause: true });
+    _paintTimelineWaveforms(wrap);
+  });
+  _tlPreviewVideo = video;
+  _tlPreviewRaf = requestAnimationFrame(previewTick);
+  return wrap;
+}
+
+function renderClips(holder, force = false) {
   if (!holder) return;
   // don't clobber user typing
-  if (holder.contains(document.activeElement) &&
+  if (!force && holder.contains(document.activeElement) &&
       ['INPUT', 'SELECT'].includes(document.activeElement.tagName)) return;
   const pj = jobs.filter(j => j.params?.project_id === pid && j.type === 'render' && j.status === 'done');
   const order = clipsArr();
@@ -7176,32 +11916,26 @@ function renderClips(holder) {
       saveProject({ clips: order, settings: st() });
     }
   }
+  if (ensureClipIds(order)) saveProject({ clips: order });
   // clips PERSIST across restarts and even if the job record is deleted —
   // only manual 移除 removes them (files stay until user deletes)
 
   // 数据没变就跳过重建：4 秒轮询会反复调用本函数，无条件 innerHTML=''
   // 会把每个 <video> 缩略图销毁重造、重新加载海报帧 → 缩略图每 4 秒闪一次
-  const fmtSecs = (s) => s >= 60
-    ? `${Math.floor(s / 60)}分${String(Math.round(s % 60)).padStart(2, '0')}秒`
-    : `${s.toFixed(1)}秒`;
-  // 生成耗时：优先读片段上持久化的 gen_seconds（任务记录可能已被清理），
-  // 旧条目回退查任务记录
-  const genDurOf = (c) => {
-    if (c.gen_seconds) return fmtSecs(c.gen_seconds);
-    const jr = jobs.find(j => j.id === c.job_id);
-    return (jr && jr.ended_at && jr.started_at) ? fmtSecs(jr.ended_at - jr.started_at) : '';
-  };
   const sig = JSON.stringify(order.map(c =>
-    [c.job_id, c.trim_start, c.trim_end, c.transition_in, c.transition_seconds,
+    [c.clip_id, c.job_id, c.trim_start, c.trim_end, c.transition_in, c.transition_seconds,
      c.overlap_frames, c.overlap_trim || 'none', c.color_match !== false,
      !!c.isNew, !!c.seamless, !!c.overlap_verified, !!c.anchor_audio_locked,
-     !!c.audio_overlap_verified, !!c.external, c.title, genDurOf(c)]));
-  if (sig === _clipsSig && holder.children.length) return;
+     !!c.audio_overlap_verified, !!c.external, c.title]));
+  if (!force && sig === _clipsSig && holder.children.length) return;
   _clipsSig = sig;
+  _stopTimelinePreview();
+  const oldTimelineWrap = holder.querySelector('.tl-shell');
+  const keepTimelineFocus = !!oldTimelineWrap && document.activeElement === oldTimelineWrap;
 
   holder.innerHTML = '';
   const moduleRoot = el(`<div class="col module-shell" data-module="clips"><div class="row module-head clips-module-head" style="flex-wrap:wrap">
-    <button class="mod-fold" type="button">▾</button><h3 class="grow">剪辑台（${order.length}）— 拖拽/箭头排序</h3>
+    <button class="mod-fold" type="button">▾</button><h3 class="grow">剪辑台（${order.length}）</h3>
     <span class="muted" style="align-self:center">合并输出到：</span><div class="col" style="gap:4px">
       <input id="cl-outdir" value="${outdirVal}" style="width:250px">
       <div class="row" style="gap:6px;justify-content:flex-end">
@@ -7211,6 +11945,14 @@ function renderClips(holder) {
     </div><button class="mod-pin" type="button">📍</button></div>
     <div class="row clips-toolbar" style="flex-wrap:wrap;gap:8px;margin-top:6px">
     <div class="muted grow">🔗 新接力片段自带39帧画面+音轨重叠（旧22帧片段保留原值；自动加入时默认裁掉前39帧）。⚠ 若提示音频锁定未确认：视频仍已保留可合并，请试听接缝或重新生成。</div>
+      <label style="display:flex;align-items:center;gap:6px;margin:0" title="硬切/重叠裁切合并走单次 FFmpeg 滤镜链并一次编码；NVENC 优先更快，失败自动回退 libx264。带过渡的合并仍使用兼容路径。">
+        <span class="muted">合并编码</span>
+        <select id="cl-merge-encoder" style="width:auto">
+          <option value="x264">libx264（默认 / 高质量）</option>
+          <option value="auto">自动 · NVENC 优先（更快）</option>
+          <option value="nvenc">NVENC（失败回退 libx264）</option>
+        </select>
+      </label>
       <button class="btn ghost" id="cl-libbtn" type="button" title="从本项目生成/合并的作品视频中选择添加">＋ 从作品库添加</button>
     </div>`);
   holder.appendChild(moduleRoot);
@@ -7236,103 +11978,25 @@ function renderClips(holder) {
     } catch (e) { toast(`打开失败: ${e.message}`, 'err'); }
   };
   holder.querySelector('#cl-libbtn').onclick = () => openProjectLibraryPicker(order, holder);
-
-
-  if (!order.length) moduleRoot.appendChild(el('<div class="card muted">还没有生成的视频 — 上方写提示词点「生成视频」，完成后自动出现在这里</div>'));
-
-  const list = el('<div class="col"></div>');
-  order.forEach((c, i) => {
-    const url = `${mediaUrl(c.output_path)}`;
-    // 该片段的生成耗时（来自任务记录的 started_at/ended_at；外部视频无记录不显示）
-    const genDur = genDurOf(c);
-    const isExternal = !!c.external || /^ext_/.test(String(c.job_id || ''));
-    const cTitle = isExternal && !String(c.title || '').includes('外部素材')
-      ? `外部素材 · ${c.title || ''}` : (c.title || '');
-    const ovn = overlapFramesOf(c);
-    const relayLegacy = !!c.seamless && ovn !== RELAY_OVERLAP_DEFAULT;
-    const relayAudioWarn = !!c.seamless && !!c.overlap_verified && !!c.anchor_audio_locked && !c.audio_overlap_verified && !relayLegacy;
-    const relayBadge = c.audio_overlap_verified ? '音画接力'
-      : (relayLegacy ? `旧${ovn}帧尾帧接力` : (relayAudioWarn ? '⚠ 视频锁定·音频待确认' : '尾帧接力'));
-    const card = el(`<div class="card row" draggable="true" data-cid="${c.job_id}" style="${c.isNew ? 'border-color:var(--warn)' : ''}">
-      <span style="cursor:grab;color:var(--txt2);font-weight:700;min-width:36px">#${i + 1}${c.isNew ? '<span style="color:var(--warn)"> NEW</span>' : ''}</span>
-      <video src="${url}#t=0.5" preload="metadata" muted style="width:130px;height:74px;object-fit:cover;border-radius:6px;background:#000;cursor:pointer"></video>
-      <div class="col grow" style="gap:4px">
-        <div style="font-size: calc(13px * var(--ui-scale, 1))">${escHtml(cTitle)}${isExternal ? ' <span class="external-mark" title="外部导入素材：复制到项目 inbox，可参与裁剪和合并">📥 外部素材</span>' : ''}${c.seamless ? ` <span class="pin" title="${relayLegacy ? `旧${ovn}帧接力片段（升级前生成）：本文件自带${ovn}帧头部重叠，不能按39帧裁切；要使用39帧音画锁定请重新生成。` : (c.overlap_verified ? `输出前${ovn}帧已逐帧验证复现锚片${c.audio_overlap_verified ? '，音轨也已验证锁定' : ''}；本片段自带${ovn}帧头部重叠，请在下方选择是否裁切` : '生成时选择了无缝接力；本片段可能带头部重叠，请在下方确认裁切方式')}">🔗 ${relayBadge}${c.overlap_verified ? ' ✓' : ''}</span>` : ''}${genDur ? ` <span class="muted">⏱ 生成耗时 ${genDur}</span>` : ''}</div>
-        <div class="muted relay-clip-hint" style="font-size: calc(12px * var(--ui-scale, 1))">${overlapHint(c)}</div>
-        <div class="grid3" style="margin-top:4px">
-          <div><label>入点(s)</label><input type="number" step="0.1" min="0" value="${c.trim_start ?? 0}" data-f="trim_start"></div>
-          <div><label>出点(s)</label><input type="number" step="0.1" min="0" value="${c.trim_end ?? ''}" data-f="trim_end" placeholder="结尾"></div>
-          <div><label>与上段过渡</label><select data-f="transition_in" ${i === 0 ? 'disabled title="第一段前面没有片段"' : ''}>
-            ${['none|硬切', 'fade|交叉淡化', 'dissolve|溶解', 'fadeblack|黑场', 'fadewhite|白场', 'wipeleft|左擦除', 'slideleft|左滑', 'smoothleft|平滑左', 'radial|径向'].map(o => {
-    const [v, t] = o.split('|');
-    return `<option value="${v}" ${(c.transition_in || 'none') === v ? 'selected' : ''}>${t}</option>`;
-  }).join('')}</select></div>
-        </div>
-        <div class="row" style="margin-top:4px;align-items:flex-end;flex-wrap:wrap;gap:12px">
-          <div style="width:190px"><label>重叠帧处理（${ovn}帧）</label><select data-f="overlap_trim">
-            <option value="none" ${(c.overlap_trim || 'none') === 'none' ? 'selected' : ''}>不裁切（完整保留）</option>
-            <option value="head" ${c.overlap_trim === 'head' ? 'selected' : ''}>裁掉前${ovn}帧</option>
-            <option value="tail" ${c.overlap_trim === 'tail' ? 'selected' : ''}>裁掉后${ovn}帧</option>
-          </select></div>
-          <div style="width:120px"><label>过渡时长(s)</label>
-            <input type="number" step="0.1" min="0" max="2" value="${c.transition_seconds ?? 0.4}" data-f="transition_seconds"></div>
-          <label style="display:flex;gap:6px;align-items:center;margin-bottom:6px"
-            title="${i === 0 ? '第一段是后续片段的衔接色调基准' : '取上一段保留画面的最后39帧与本段裁切后的开头39帧对齐色调；只做小幅校正，不再用首段整片均值拉扯'}">
-            <input type="checkbox" data-f="color_match" ${c.color_match !== false ? 'checked' : ''} ${i === 0 ? 'disabled' : ''}>
-            ${i === 0 ? '首段（衔接色调基准）' : '自动匹配上一段结尾色调（最后39帧）'}</label>
-        </div>
-      </div>
-      <div class="col" style="gap:6px">
-        <button class="btn small ghost up" title="上移">↑</button>
-        <button class="btn small ghost down" title="下移">↓</button>
-        <button class="btn small ghost danger rm" title="移出列表（不删文件）">移出</button>
-      </div>
-    </div>`);
-    card.querySelectorAll('input,select').forEach(inp => {
-      inp.onchange = () => {
-        const f = inp.dataset.f;
-        c[f] = f === 'color_match' ? inp.checked
-          : (f === 'trim_start' || f === 'transition_seconds') ? (parseFloat(inp.value) || 0)
-          : f === 'trim_end' ? (inp.value === '' ? null : parseFloat(inp.value))
-          : inp.value;
-        c.isNew = false;
-        saveProject({ clips: order });
-        const hint = card.querySelector('.relay-clip-hint');
-        if (hint) hint.textContent = overlapHint(c);
-      };
-    });
-    const mv = card.querySelector('video');
-    mv.onclick = () => openModal(el(`<div class="col"><h3>${c.title}</h3><video class="small-vid" src="${url}" controls autoplay></video></div>`));
-    card.querySelector('.up').onclick = () => { if (i > 0) { [order[i - 1], order[i]] = [order[i], order[i - 1]]; saveProject({ clips: order }); renderClips(holder); } };
-    card.querySelector('.down').onclick = () => { if (i < order.length - 1) { [order[i + 1], order[i]] = [order[i], order[i + 1]]; saveProject({ clips: order }); renderClips(holder); } };
-    card.querySelector('.rm').onclick = () => {
-      order.splice(i, 1);
-      if (c.job_id && !String(c.job_id).startsWith('ext_')) {
-        const seen = st().seen_jobs ||= [];
-        if (!seen.includes(c.job_id)) seen.push(c.job_id);
-      }
-      saveProject({ clips: order, settings: st() });
-      renderClips(holder);
+  const encSel = holder.querySelector('#cl-merge-encoder');
+  if (encSel) {
+    encSel.value = st().merge_encoder || 'x264';
+    encSel.onchange = () => {
+      st().merge_encoder = encSel.value;
+      saveProject({ settings: st() });
     };
-    card.addEventListener('dragstart', () => { dragId = c.job_id; });
-    card.addEventListener('dragover', (e) => e.preventDefault());
-    card.addEventListener('drop', (e) => {
-      e.preventDefault();
-      const from = order.findIndex(x => x.job_id === dragId);
-      if (from >= 0 && from !== i) {
-        const [m] = order.splice(from, 1);
-        order.splice(i, 0, m);
-        saveProject({ clips: order });
-        renderClips(holder);
-      }
-    });
-    list.appendChild(card);
-  });
-  moduleRoot.appendChild(list);
+  }
+
+  const timelineWrap = renderTimelineEditor(holder, order);
+  moduleRoot.appendChild(timelineWrap);
+  if (keepTimelineFocus && timelineWrap.isConnected) {
+    try { timelineWrap.focus({ preventScroll: true }); } catch { /* */ }
+  }
 
   const btn = el('<button class="btn ok merge-cta">🎬 合并输出（MP4）</button>');
   btn.onclick = async () => {
-    if (order.length < 2) { toast('至少需要两段视频', 'warn'); return; }
+    const mergeHasExtras = _tlExtraTracks().some(t => (t.clips || []).length > 0);
+    if (order.length < 2 && !mergeHasExtras) { toast('至少需要两段视频（或一段视频加叠加视频/独立音频轨）', 'warn'); return; }
     const outdir = outIn.value.trim();
     if (!outdir) { toast('请填写输出目录（将自动创建）', 'warn'); return; }
     outdirVal = outdir;
@@ -7340,25 +12004,14 @@ function renderClips(holder) {
     saveProject({ clips: order, settings: st() });
     await flushSave();
     if (_saveState === 'error') { toast('当前设置尚未保存，已取消提交合并', 'err', 7000); return; }
-    try {
-      const mj = await api.createJob({
-        type: 'merge', title: `${proj.name} · 合并输出`,
-        params: {
-          clips: order.map(c => ({
-            path: c.output_path, trim_start: c.trim_start || 0, trim_end: c.trim_end ?? null,
-            color_match: c.color_match !== false, transition_in: c.transition_in || 'none',
-            transition_seconds: c.transition_seconds ?? 0.4,
-            seamless: !!c.seamless,
-            overlap_frames: overlapFramesOf(c),
-            overlap_trim: c.overlap_trim || 'none',
-          })),
-          edit: { color_match_strength: clipStrength,
-                  color_match_base: 0,
-                  color_match_mode: 'seam',
-                  audio_mode: clipAudio },
-          output_dir: outdir, project_id: pid,
-        },
-      });
+  try {
+    const mergeParams = _tlBuildMergeParams(order);
+    mergeParams.output_dir = outdir;
+    mergeParams.project_id = pid;
+    const mj = await api.createJob({
+      type: 'merge', title: `${proj.name} · 合并输出`,
+      params: mergeParams,
+    });
       jobs.unshift(mj);
       toast(`合并任务已排队 → ${outdir}`, 'ok', 6000);
       renderMergedProgress();
@@ -7366,7 +12019,7 @@ function renderClips(holder) {
     } catch (e) { toast(`提交失败: ${e.message}`, 'err'); }
   };
   moduleRoot.appendChild(btn);
-  moduleRoot.appendChild(el('<div class="muted" style="clear:both">重叠帧按帧号精确裁切（画面、音频同步）；未选择裁切则完整进入合并。自动色调匹配比较上段保留画面的最后39帧与本段裁切后的开头39帧。要真正无缝：上一段保留到结尾，下一段选择「裁掉前39帧」并用硬切。新接力锚片锁定39帧画面+39帧音轨；旧22帧片段仍按其原重叠帧数处理。输出固定 MP4。</div>'));
+  moduleRoot.appendChild(el('<div class="muted" style="clear:both">重叠帧按帧号精确裁切（画面、音频同步）；未选择裁切则完整进入合并。自动色调匹配比较上段保留画面的最后39帧与本段裁切后的开头39帧。要真正无缝：上一段保留到结尾，下一段选择「裁掉前39帧」（新片段默认硬切）。新接力锚片锁定39帧画面+39帧音轨；旧22帧片段仍按其原重叠帧数处理。输出固定 MP4。</div>'));
   wireModule(moduleRoot);
 }
 
@@ -7994,8 +12647,11 @@ function renderMergedResults(holder) {
     <div id="merged-progress" class="merged-progress" style="display:none"></div>
     ${body}
   </section>`);
+  // 合并成片会反复刷新内容；保留模块板加在槽位上的左右调宽手柄。
+  const keepHandles = [...holder.children].filter(n => n.classList.contains('mod-resize-handle'));
+  for (const h of keepHandles) h.remove();
   holder.innerHTML = '';
-  holder.appendChild(panel);
+  holder.append(...keepHandles, panel);
   wireModule(panel);
   panel.querySelector('.merged-refresh').onclick = async () => {
     await refreshMergedResults(true);
@@ -8072,6 +12728,351 @@ function _fileNameOf(path) {
 function _folderOfFile(path) {
   const p = String(path || '').replace(/\\/g, '/');
   return p.slice(0, p.lastIndexOf('/'));
+}
+function openUpscaleViewer({ srcUrl, outUrl, srcPath = '', outPath = '', mode: initialMode = 'side' } = {}) {
+  if (!srcUrl || !outUrl) {
+    toast('放大预览需要同时有原片和超分结果', 'warn', 3500);
+    return;
+  }
+  document.querySelectorAll('.upv-overlay').forEach(n => n.remove());
+  document.querySelectorAll('.upscale-modal video').forEach(v => { try { v.pause(); } catch { /* */ } });
+  document.body.classList.add('upv-open');
+  const overlay = el(`<div class="upv-overlay" role="dialog" aria-modal="true" aria-label="超分对比放大预览">
+    <div class="upv-shell">
+      <div class="upv-head">
+        <div class="upv-head-main">
+          <div class="upv-kicker">TELA UPSCALE · COMPARE</div>
+          <div class="upv-title">超分对比 · 放大预览</div>
+        </div>
+        <div class="upv-actions">
+          <button class="btn small ghost upv-wipe-toggle" type="button" title="在左右并排和前后擦除之间切换">⇄ 前后对比</button>
+          <span class="upv-zoom-tools">
+            <button class="btn small ghost upv-zoom-out" type="button" title="缩小">−</button>
+            <span class="upv-zoom-label">100%</span>
+            <button class="btn small ghost upv-zoom-in" type="button" title="放大">＋</button>
+            <button class="btn small ghost upv-zoom-reset" type="button" title="恢复到适应窗口">适应</button>
+          </span>
+          <button class="btn small ghost upv-fullscreen" type="button" title="浏览器全屏">⛶</button>
+          ${outPath ? '<button class="btn small ghost upv-open-dir" type="button" title="打开超分输出文件夹">📂</button>' : ''}
+          <button class="upv-close" type="button" title="关闭（Esc）">✕</button>
+        </div>
+      </div>
+      <div class="upv-stage">
+        <div class="upv-side">
+          <article class="upv-pane">
+            <div class="upv-pane-head"><b>A · 原片</b><span class="upv-file upv-file-a"></span></div>
+            <div class="upv-viewport"><div class="upv-zoom upv-zoom-a"></div></div>
+          </article>
+          <article class="upv-pane result">
+            <div class="upv-pane-head"><b>B · 超分结果</b><span class="upv-file upv-file-b"></span></div>
+            <div class="upv-viewport"><div class="upv-zoom upv-zoom-b"></div></div>
+          </article>
+        </div>
+        <div class="upv-wipe" hidden>
+          <div class="upv-wipe-stage">
+            <div class="upv-zoom upv-zoom-wipe"></div>
+            <div class="upv-wipe-badge left">A · 原片</div>
+            <div class="upv-wipe-badge right">B · 超分</div>
+            <div class="upv-wipe-line"><span class="upv-wipe-grip">⟷</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="upv-controls">
+        <button class="btn ok upv-play" type="button">▶ 同步播放</button>
+        <input class="upv-seek" type="range" min="0" max="1" step="0.001" value="0" aria-label="预览进度">
+        <span class="upv-time">00:00.00 / 00:00.00</span>
+        <label class="upv-loop"><input type="checkbox" checked> 循环</label>
+        <label class="upv-wipe-pos-wrap" hidden>对比位置 <input class="upv-wipe-pos" type="range" min="0" max="100" value="50"></label>
+        <span class="upv-hint muted">滚轮缩放 · 放大后拖拽平移 · 双击复位</span>
+      </div>
+    </div>
+  </div>`);
+  const videoA = el('<video class="upv-video upv-video-a" muted playsinline preload="auto"></video>');
+  const videoB = el('<video class="upv-video upv-video-b" muted playsinline preload="auto"></video>');
+  videoA.muted = true; videoB.muted = true;
+  videoA.src = srcUrl; videoB.src = outUrl;
+  const side = overlay.querySelector('.upv-side');
+  const wipe = overlay.querySelector('.upv-wipe');
+  const wipeStage = overlay.querySelector('.upv-wipe-stage');
+  const wipeZoom = overlay.querySelector('.upv-zoom-wipe');
+  const paneZoomA = overlay.querySelector('.upv-zoom-a');
+  const paneZoomB = overlay.querySelector('.upv-zoom-b');
+  const wipeLine = overlay.querySelector('.upv-wipe-line');
+  const wipePos = overlay.querySelector('.upv-wipe-pos');
+  const wipePosWrap = overlay.querySelector('.upv-wipe-pos-wrap');
+  const wipeToggle = overlay.querySelector('.upv-wipe-toggle');
+  const seek = overlay.querySelector('.upv-seek');
+  const timeEl = overlay.querySelector('.upv-time');
+  const playBtn = overlay.querySelector('.upv-play');
+  const loopCb = overlay.querySelector('.upv-loop input');
+  const zoomLabel = overlay.querySelector('.upv-zoom-label');
+  const fileA = overlay.querySelector('.upv-file-a');
+  const fileB = overlay.querySelector('.upv-file-b');
+  const closeBtn = overlay.querySelector('.upv-close');
+  const outDirBtn = overlay.querySelector('.upv-open-dir');
+  fileA.textContent = _fileNameOf(srcPath) || '原片';
+  fileB.textContent = _fileNameOf(outPath) || '超分结果';
+  fileA.title = srcPath || '';
+  fileB.title = outPath || '';
+
+  let mode = 'side';
+  let zoom = 1;
+  let panX = 0;
+  let panY = 0;
+  let playing = false;
+  let raf = 0;
+  let duration = 0;
+  let wipePct = 50;
+  let panDrag = null;
+  let wipeDrag = null;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  function visibleViewport() {
+    return mode === 'wipe' ? wipeStage : overlay.querySelector('.upv-viewport');
+  }
+  function applyTransform() {
+    for (const z of overlay.querySelectorAll('.upv-zoom')) {
+      z.style.transform = `translate(${panX.toFixed(2)}px, ${panY.toFixed(2)}px) scale(${zoom.toFixed(4)})`;
+    }
+    zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    overlay.classList.toggle('is-zoomed', zoom > 1.001);
+  }
+  function clampPan(vp) {
+    if (!vp) return;
+    if (zoom <= 1.001) { panX = 0; panY = 0; return; }
+    const mx = vp.clientWidth * (zoom - 1) / 2;
+    const my = vp.clientHeight * (zoom - 1) / 2;
+    panX = clamp(panX, -mx, mx);
+    panY = clamp(panY, -my, my);
+  }
+  function zoomAt(factor, clientX, clientY, vp) {
+    const next = clamp(zoom * factor, 1, 10);
+    if (Math.abs(next - zoom) < 0.0001) return;
+    const rect = vp.getBoundingClientRect();
+    const cx = (clientX == null ? rect.left + rect.width / 2 : clientX) - (rect.left + rect.width / 2);
+    const cy = (clientY == null ? rect.top + rect.height / 2 : clientY) - (rect.top + rect.height / 2);
+    const ratio = next / zoom;
+    panX = cx - (cx - panX) * ratio;
+    panY = cy - (cy - panY) * ratio;
+    zoom = next;
+    clampPan(vp);
+    applyTransform();
+  }
+  function resetZoom() {
+    zoom = 1; panX = 0; panY = 0;
+    applyTransform();
+  }
+  function applyWipe() {
+    wipePct = clamp(wipePct, 0, 100);
+    wipeStage.style.setProperty('--wipe', `${wipePct}%`);
+    if (wipePos) wipePos.value = String(wipePct);
+  }
+  function setMode(next) {
+    if (next !== 'side' && next !== 'wipe') return;
+    if (mode === next) return;
+    const wasPlaying = playing;
+    if (wasPlaying) setPlaying(false);
+    mode = next;
+    if (mode === 'wipe') {
+      wipeZoom.appendChild(videoB);
+      wipeZoom.appendChild(videoA);
+      side.hidden = true;
+      wipe.hidden = false;
+    } else {
+      paneZoomA.appendChild(videoA);
+      paneZoomB.appendChild(videoB);
+      side.hidden = false;
+      wipe.hidden = true;
+    }
+    wipeToggle.textContent = mode === 'wipe' ? '▦ 左右并排' : '⇄ 前后对比';
+    if (wipePosWrap) wipePosWrap.hidden = mode !== 'wipe';
+    panX = 0; panY = 0;
+    applyTransform();
+    if (wasPlaying) setPlaying(true);
+  }
+  function fmtTime(t) {
+    const x = Math.max(0, Number(t) || 0);
+    const m = Math.floor(x / 60);
+    return `${String(m).padStart(2, '0')}:${(x % 60).toFixed(2).padStart(5, '0')}`;
+  }
+  function updateTimeUI() {
+    const t = Math.min(Number(videoA.currentTime) || 0, duration || Infinity);
+    if (Number.isFinite(duration) && duration > 0) {
+      seek.max = String(duration);
+      if (document.activeElement !== seek) seek.value = String(clamp(t, 0, duration));
+    }
+    timeEl.textContent = `${fmtTime(t)} / ${fmtTime(duration || 0)}`;
+  }
+  function setPlaying(want) {
+    want = !!want;
+    if (want === playing) {
+      playBtn.textContent = want ? '⏸ 暂停同步' : '▶ 同步播放';
+      return;
+    }
+    if (want) {
+      if (Number.isFinite(duration) && duration > 0 && videoA.currentTime >= duration - 0.05) {
+        try { videoA.currentTime = 0; videoB.currentTime = 0; } catch { /* */ }
+      }
+      playing = true;
+      const pa = videoA.play();
+      const pb = videoB.play();
+      if (pa && pa.catch) pa.catch(() => { playing = false; playBtn.textContent = '▶ 同步播放'; });
+      if (pb && pb.catch) pb.catch(() => { playing = false; playBtn.textContent = '▶ 同步播放'; });
+      playBtn.textContent = '⏸ 暂停同步';
+    } else {
+      playing = false;
+      try { videoA.pause(); videoB.pause(); } catch { /* */ }
+      playBtn.textContent = '▶ 同步播放';
+    }
+  }
+  function tick() {
+    if (!overlay.isConnected) return;
+    if (playing) {
+      const dur = Number.isFinite(duration) && duration > 0 ? duration
+        : Math.min(Number(videoA.duration) || 0, Number(videoB.duration) || 0);
+      if (dur > 0 && Math.max(videoA.currentTime || 0, videoB.currentTime || 0) >= dur - 0.02) {
+        if (loopCb.checked) {
+          try { videoA.currentTime = 0; videoB.currentTime = 0; } catch { /* */ }
+        } else {
+          try { videoA.currentTime = dur; videoB.currentTime = dur; } catch { /* */ }
+          setPlaying(false);
+        }
+      }
+      if (playing && Math.abs((videoA.currentTime || 0) - (videoB.currentTime || 0)) > 0.06) {
+        try { videoB.currentTime = Math.min(videoA.currentTime, Number(videoB.duration) || videoA.currentTime); } catch { /* */ }
+      }
+      updateTimeUI();
+    }
+    raf = requestAnimationFrame(tick);
+  }
+  function syncDuration() {
+    const a = Number(videoA.duration) || 0;
+    const b = Number(videoB.duration) || 0;
+    duration = a && b ? Math.min(a, b) : (a || b);
+    if (Number.isFinite(duration) && duration > 0) seek.max = String(duration);
+    updateTimeUI();
+  }
+
+  overlay.addEventListener('wheel', (e) => {
+    const vp = e.target.closest('.upv-viewport, .upv-wipe-stage');
+    if (!vp) return;
+    e.preventDefault();
+    zoomAt(Math.exp(-e.deltaY * 0.0014), e.clientX, e.clientY, vp);
+  }, { passive: false });
+  overlay.querySelector('.upv-zoom-in').onclick = () => {
+    const vp = visibleViewport();
+    if (vp) zoomAt(1.2, null, null, vp);
+  };
+  overlay.querySelector('.upv-zoom-out').onclick = () => {
+    const vp = visibleViewport();
+    if (vp) zoomAt(1 / 1.2, null, null, vp);
+  };
+  overlay.querySelector('.upv-zoom-reset').onclick = resetZoom;
+  overlay.addEventListener('dblclick', (e) => {
+    if (e.target.closest('.upv-viewport, .upv-wipe-stage')) resetZoom();
+  });
+  wipeToggle.onclick = () => setMode(mode === 'wipe' ? 'side' : 'wipe');
+  overlay.querySelector('.upv-play').onclick = () => setPlaying(!playing);
+  seek.addEventListener('input', () => {
+    const t = Number(seek.value) || 0;
+    setPlaying(false);
+    for (const v of [videoA, videoB]) {
+      try { v.currentTime = Math.min(t, Number(v.duration) || t); } catch { /* */ }
+    }
+    updateTimeUI();
+  });
+  loopCb.onchange = () => { /* tick reads the live checkbox each frame */ };
+  overlay.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || zoom <= 1.001) return;
+    const vp = e.target.closest('.upv-viewport, .upv-wipe-stage');
+    if (!vp || e.target.closest('.upv-wipe-line')) return;
+    e.preventDefault();
+    panDrag = { x: e.clientX, y: e.clientY, px: panX, py: panY, vp };
+  });
+  wipeLine.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    wipeDrag = true;
+  });
+  const onPointerMove = (e) => {
+    if (panDrag) {
+      panX = panDrag.px + (e.clientX - panDrag.x);
+      panY = panDrag.py + (e.clientY - panDrag.y);
+      clampPan(panDrag.vp);
+      applyTransform();
+    }
+    if (wipeDrag) {
+      const r = wipeStage.getBoundingClientRect();
+      if (r.width > 0) {
+        wipePct = (e.clientX - r.left) / r.width * 100;
+        applyWipe();
+      }
+    }
+  };
+  const onPointerUp = () => { panDrag = null; wipeDrag = null; };
+  window.addEventListener('pointermove', onPointerMove, { passive: false });
+  window.addEventListener('pointerup', onPointerUp);
+  window.addEventListener('pointercancel', onPointerUp);
+  wipePos.addEventListener('input', () => {
+    wipePct = Number(wipePos.value) || 0;
+    applyWipe();
+  });
+  for (const v of [videoA, videoB]) {
+    v.addEventListener('loadedmetadata', syncDuration);
+    v.addEventListener('durationchange', syncDuration);
+    v.addEventListener('error', () => {
+      timeEl.textContent = '视频无法加载';
+    });
+  }
+  overlay.querySelector('.upv-fullscreen').onclick = async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else if (overlay.querySelector('.upv-shell').requestFullscreen) await overlay.querySelector('.upv-shell').requestFullscreen();
+      else toast('当前浏览器不支持全屏', 'warn', 3000);
+    } catch (e) { toast(`全屏失败: ${e.message}`, 'warn', 3600); }
+  };
+  if (outDirBtn) outDirBtn.onclick = async () => {
+    try {
+      await api.openFolder(_folderOfFile(outPath), false);
+      toast('已在资源管理器打开超分输出文件夹', 'ok', 3000);
+    } catch (e) { toast(`打开文件夹失败: ${e.message}`, 'err', 5000); }
+  };
+  const close = () => {
+    setPlaying(false);
+    cancelAnimationFrame(raf);
+    window.removeEventListener('pointermove', onPointerMove);
+    window.removeEventListener('pointerup', onPointerUp);
+    window.removeEventListener('pointercancel', onPointerUp);
+    document.removeEventListener('keydown', onKey);
+    try { videoA.pause(); videoB.pause(); } catch { /* */ }
+    videoA.removeAttribute('src'); videoB.removeAttribute('src');
+    overlay.remove();
+    document.body.classList.remove('upv-open');
+  };
+  function onKey(e) {
+    if (e.key === 'Escape') { e.preventDefault(); close(); return; }
+    const tag = (document.activeElement?.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') return;
+    if (e.code === 'Space') { e.preventDefault(); setPlaying(!playing); }
+    else if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
+      e.preventDefault();
+      setPlaying(false);
+      const step = (e.code === 'ArrowRight' ? 1 : -1) / 24;
+      const t = clamp((Number(videoA.currentTime) || 0) + step, 0, duration || 1e9);
+      try { videoA.currentTime = t; videoB.currentTime = t; } catch { /* */ }
+      updateTimeUI();
+    }
+  }
+  document.addEventListener('keydown', onKey);
+  closeBtn.onclick = close;
+  paneZoomA.appendChild(videoA);
+  paneZoomB.appendChild(videoB);
+  applyWipe();
+  applyTransform();
+  document.body.appendChild(overlay);
+  if (initialMode === 'wipe') setMode('wipe');
+  syncDuration();
+  raf = requestAnimationFrame(tick);
 }
 async function openUpscaleModal(initialSrc = '') {
   let modelData = { items: [], missing_variants: [] };
@@ -8225,7 +13226,9 @@ async function openUpscaleModal(initialSrc = '') {
          <span class="muted">${busy ? '完成后会自动在这里显示可播放结果。' : '点击上方「开始超分」，完成后自动显示超分视频。'}</span></div>`;
     holder.innerHTML = `<div class="up-preview-head"><b>预览对比</b>
         <span class="muted grow">左侧原片 / 右侧超分结果</span>
-        ${ou && state.origUrl ? '<button class="btn small ghost up-sync" type="button">▶ 同步播放</button>' : ''}</div>
+        ${ou && state.origUrl ? '<button class="btn small ghost up-sync" type="button">▶ 同步播放</button>'
+          + '<button class="btn small ghost up-view" type="button" title="打开占满窗口的对比预览（同步播放/滚轮缩放/拖拽平移）">🔍 放大预览</button>'
+          + '<button class="btn small ghost up-view-wipe" type="button" title="打开放大预览并进入前后擦除对比">⇄ 前后对比</button>' : ''}</div>
       <div class="up-preview-grid">
         <article class="up-pcard"><div class="up-pcard-head"><span class="up-pname">A · 原片预览</span><span class="up-tag">SOURCE</span></div>
           <div class="up-player">${left}</div>
@@ -8256,6 +13259,14 @@ async function openUpscaleModal(initialSrc = '') {
         a.pause(); b.pause(); sync.textContent = '▶ 同步播放';
       }
     };
+    const viewBtn = holder.querySelector('.up-view');
+    const viewWipeBtn = holder.querySelector('.up-view-wipe');
+    if (viewBtn) viewBtn.onclick = () => openUpscaleViewer({
+      srcUrl: state.origUrl, outUrl: ou, srcPath: src, outPath: out, mode: 'side',
+    });
+    if (viewWipeBtn) viewWipeBtn.onclick = () => openUpscaleViewer({
+      srcUrl: state.origUrl, outUrl: ou, srcPath: src, outPath: out, mode: 'wipe',
+    });
     holder.querySelectorAll('video').forEach(v => {
       v.addEventListener('ended', () => {});
     });
@@ -9568,6 +14579,62 @@ async function boot() {
       saveNow();
     }
   });
+  document.addEventListener('keydown', (e) => {
+    if (view !== 'project' || !_tlToolCtx) return;
+    const ctx = _tlToolCtx;
+    if (!ctx.wrap?.isConnected) return;
+    if (e.defaultPrevented || e.isComposing) return;
+    const ae = document.activeElement;
+    const hover = ctx.hover();
+    const aeInWrap = !!(ae && ctx.wrap.contains(ae));
+    if (!hover && !aeInWrap) return;
+    const mod = e.ctrlKey || e.metaKey;
+    const k = String(e.key || '').toLowerCase();
+    const isSpace = e.key === ' ' || e.code === 'Space';
+    const isDelete = e.key === 'Delete';
+    const isModeKey = !mod && !e.altKey && (k === 'c' || k === 'a');
+    if (!mod && !isSpace && !isDelete && !isModeKey) return;
+    const nonTextTypes = new Set(['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'color', 'file']);
+    const editing = !!(ae && (ae.tagName === 'TEXTAREA' || ae.isContentEditable
+      || (ae.tagName === 'INPUT' && !nonTextTypes.has(String(ae.type || 'text').toLowerCase()))));
+    if (editing && (mod || isSpace || isDelete || e.altKey)) return;
+    if (editing && isModeKey && (!hover || aeInWrap)) return;
+    if (e.altKey) return;
+    if (document.querySelector('#modal-root.open') || document.body.classList.contains('tl-preview-open')) return;
+    if (mod) {
+      if (k === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) ctx.redo(); else ctx.undo();
+      } else if (!e.shiftKey && k === 'y') {
+        e.preventDefault();
+        ctx.redo();
+      } else if (!e.shiftKey && k === 'c') {
+        e.preventDefault();
+        ctx.copy();
+      } else if (!e.shiftKey && k === 'x') {
+        e.preventDefault();
+        ctx.cut();
+      } else if (!e.shiftKey && k === 'v') {
+        e.preventDefault();
+        ctx.paste();
+      }
+      return;
+    }
+    if (isSpace) {
+      e.preventDefault();
+      ctx.togglePlay();
+      return;
+    }
+    if (isDelete) {
+      e.preventDefault();
+      ctx.deleteSelected();
+      return;
+    }
+    if (isModeKey) {
+      e.preventDefault();
+      ctx.setMode(k === 'c' ? 'cut' : 'select');
+    }
+  });
   document.addEventListener('click', (e) => {
     if (e.target.closest('.glp-shot')) return;
     document.querySelectorAll('.glp-shot.expanded').forEach(el => {
@@ -9584,11 +14651,12 @@ async function boot() {
       toast('请把素材拖到对应的参考素材上传区域（图片参考 / 视频参考 / 音频参考）', 'warn', 4200);
     }
   });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden' && _pendingPatch && pid) flushSave();
-  });
-  window.addEventListener('pagehide', () => {
-    if (!_pendingPatch || !pid) return;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && _pendingPatch && pid
+    && _autoSavePrefs.mode === 'each') flushSave();
+});
+window.addEventListener('pagehide', () => {
+  if (!_pendingPatch || !pid || _autoSavePrefs.mode !== 'each') return;
     try {
       const blob = new Blob([JSON.stringify(_pendingPatch)], { type: 'application/json' });
       if (navigator.sendBeacon(`/api/projects/${pid}`, blob)) _pendingPatch = null;

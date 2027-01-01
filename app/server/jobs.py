@@ -148,6 +148,7 @@ def create_job(jtype: str, title: str, params: dict) -> dict:
     latent_file_job = jtype == "latent" and latent_mode in ("export", "stop", "request")
     out_dir = {"render": config.SEGMENTS_DIR, "upscale": config.UPSCALED_DIR,
                "merge": config.MERGED_DIR, "image": config.IMAGES_DIR,
+               "preview": config.MERGED_DIR,
                "chain": config.MERGED_DIR,
                "refmod": config.BUNDLED_MODELS / "refmods",
                "quantize": config.BUNDLED_MODELS / "diffusion_models",
@@ -173,6 +174,8 @@ def create_job(jtype: str, title: str, params: dict) -> dict:
             if _projects.get(p_id):
                 if jtype == "merge":
                     out_dir = _projects.asset_dir(p_id, "merged")
+                elif jtype == "preview":
+                    out_dir = _projects.asset_dir(p_id, "previews")
                 elif jtype == "render":
                     out_dir = _projects.asset_dir(p_id, "videos")
                 elif jtype == "upscale":
@@ -602,7 +605,7 @@ def _run_job(job: dict) -> None:
         _run_guides(job)
     elif jtype == "upscale":
         _run_upscale(job)
-    elif jtype == "merge":
+    elif jtype in ("merge", "preview"):
         _run_merge(job)
     elif jtype == "chain":
         _run_chain(job)
@@ -3151,14 +3154,19 @@ def _run_merge(job: dict) -> None:
         if not _cancelled(jid):
             _update(jid, progress=max(0.02, min(0.99, p)), stage=stage[:120])
 
-    ffmpeg_ops.merge_clips(
+    ffmpeg_ops.merge_multitrack(
         clips, job["target"],
         base_cfg=cfg,
+        overlays=params.get("overlays") or [],
+        audio_tracks=params.get("audio_tracks") or [],
         protect_frames=int(edit.get("color_protect_frames", 12)),
         strength=float(edit.get("color_match_strength", 0.6)),
         base_index=int(edit.get("color_match_base", 0)),
         audio_mode=edit.get("audio_mode", "transition"),
         color_match_mode=str(edit.get("color_match_mode", "base")),
+        encoder=str(edit.get("merge_encoder", "x264")),
+        base_visible=bool(params.get("base_visible", True)),
+        base_audio=bool(params.get("base_audio", True)),
         progress_cb=cb,
     )
     if _cancelled(jid):

@@ -1267,6 +1267,17 @@ def api_job_create(body: dict):
                 raise HTTPException(400, f"clip missing: {c.get('path')}")
         if not title:
             title = f"合并 {len(params['clips'])} 段"
+    elif jtype == "preview":
+        if not params.get("clips"):
+            raise HTTPException(400, "preview job needs clips")
+        for c in params["clips"]:
+            if not Path(c.get("path", "")).exists():
+                raise HTTPException(400, f"clip missing: {c.get('path')}")
+        for extra in list(params.get("overlays") or []) + list(params.get("audio_tracks") or []):
+            if not Path(str(extra.get("path", ""))).exists():
+                raise HTTPException(400, f"extra track media missing: {extra.get('path')}")
+        if not title:
+            title = f"精确预览 {len(params['clips'])} 段"
     elif jtype == "chain":
         steps = params.get("steps") or []
         if not steps:
@@ -1690,7 +1701,7 @@ async def api_upload(file: UploadFile = File(...), project_id: str = Form(""),
 # ------------------------------------------------------------------ probes
 
 @app.get("/api/probe_video")
-def api_probe_video(path: str):
+def api_probe_video(path: str, fps: float | None = None):
     if not Path(path).exists():
         raise HTTPException(404, "file not found")
     try:
@@ -1702,9 +1713,187 @@ def api_probe_video(path: str):
         except Exception:
             info["frames"] = max(1, int(round(float(info.get("duration") or 0) *
                                                float(info.get("fps") or 24))))
+        if fps and fps > 0:
+            try:
+                info["normalized_fps"] = float(fps)
+                info["normalized_frames"] = ffmpeg_ops._normalized_frame_count(
+                    path, info, float(fps),
+                    int(info.get("width") or 0), int(info.get("height") or 0))
+            except Exception:
+                info["normalized_frames"] = max(1, int(round(
+                    float(info.get("duration") or 0) * float(fps))))
         return info
     except ffmpeg_ops.FfmpegError as exc:
         raise HTTPException(400, str(exc))
+
+
+@app.post("/api/convert_image")
+def api_convert_image(body: dict):
+    """Convert an uploaded still image into a short MP4 for the timeline."""
+    src = str(body.get("path") or "")
+    if not src or not Path(src).exists():
+        raise HTTPException(404, "image file not found")
+    pid = str(body.get("project_id") or "")
+    dest_dir = None
+    if pid:
+        try:
+            if projects.get(pid):
+                dest_dir = projects.asset_dir(pid, "inbox")
+        except Exception:
+            dest_dir = None
+    if dest_dir is None:
+        dest_dir = config.UPLOADS_DIR
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dst = dest_dir / f"{Path(src).stem}__still_{uuid.uuid4().hex[:6]}.mp4"
+    try:
+        out = ffmpeg_ops.convert_image_to_video(
+            src, str(dst), duration=float(body.get("duration") or 5.0),
+            fps=int(body.get("fps") or 24),
+        )
+    except ffmpeg_ops.FfmpegError as exc:
+        raise HTTPException(400, str(exc))
+    try:
+        rel = Path(out).relative_to(config.PROJECTS_DIR)
+        url = f"/pmedia/{rel.as_posix()}"
+    except ValueError:
+        try:
+            rel = Path(out).relative_to(config.OUTPUTS)
+            url = f"/media/{rel.as_posix()}"
+        except ValueError:
+            url = ""
+    return {"path": out.replace("\\", "/"), "url": url, "duration": float(body.get("duration") or 5.0)}
+
+
+@app.post("/api/clip_derive")
+def api_clip_derive(body: dict):
+    """Create an edited derivative of a clip (strip audio/mirror/reverse/freeze)."""
+    src = str(body.get("path") or "")
+    if not src or not Path(src).is_file():
+        raise HTTPException(404, "clip source not found")
+    operation = str(body.get("operation") or "").strip().lower()
+    if operation not in ("strip_audio", "mirror", "reverse", "freeze"):
+        raise HTTPException(400, f"unknown clip operation: {operation}")
+    pid = str(body.get("project_id") or "")
+    dest_dir = None
+    if pid:
+        try:
+            if projects.get(pid):
+                dest_dir = projects.asset_dir(pid, "derived")
+        except Exception:
+            dest_dir = None
+    if dest_dir is None:
+        dest_dir = config.UPLOADS_DIR
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dst = dest_dir / f"derive_{operation}_{uuid.uuid4().hex[:10]}.mp4"
+    raw_end = body.get("trim_end")
+    trim_end = None if raw_end in (None, "") else float(raw_end)
+    try:
+        out = ffmpeg_ops.derive_clip(
+            src, str(dst), operation,
+            trim_start=float(body.get("trim_start") or 0.0),
+            trim_end=trim_end,
+            time=float(body.get("time") or 0.0),
+            duration=float(body.get("duration") or 3.0),
+            fps=int(body.get("fps") or 24),
+        )
+    except ffmpeg_ops.FfmpegError as exc:
+        raise HTTPException(400, str(exc))
+    try:
+        info = ffmpeg_ops.probe(out)
+    except Exception:
+        info = {}
+    try:
+        rel = Path(out).relative_to(config.PROJECTS_DIR)
+        url = f"/pmedia/{rel.as_posix()}"
+    except ValueError:
+        try:
+            rel = Path(out).relative_to(config.OUTPUTS)
+            url = f"/media/{rel.as_posix()}"
+        except ValueError:
+            url = ""
+    return {
+        "path": out.replace("\\", "/"),
+        "url": url,
+        "operation": operation,
+        "duration": float(info.get("duration") or 0.0),
+        "has_audio": bool(info.get("has_audio")),
+        "width": int(info.get("width") or 0),
+        "height": int(info.get("height") or 0),
+        "fps": float(info.get("fps") or 0.0),
+    }
+
+
+@app.post("/api/clip_adjust")
+def api_clip_adjust(body: dict):
+    """Render a clip with adjustment-panel values baked into a derived file."""
+    src = str(body.get("path") or "")
+    if not src or not Path(src).is_file():
+        raise HTTPException(404, "clip source not found")
+    adjust = body.get("adjust") if isinstance(body.get("adjust"), dict) else {}
+    media = str(body.get("media") or "video").strip().lower()
+    if media not in ("video", "audio"):
+        raise HTTPException(400, f"unknown adjust media: {media}")
+    raw_bake = body.get("bake_geometry", True)
+    if isinstance(raw_bake, str):
+        bake_geometry = raw_bake.strip().lower() not in ("0", "false", "no", "off", "")
+    else:
+        bake_geometry = bool(raw_bake)
+    pid = str(body.get("project_id") or "")
+    dest_dir = None
+    if pid:
+        try:
+            if projects.get(pid):
+                dest_dir = projects.asset_dir(pid, "derived")
+        except Exception:
+            dest_dir = None
+    if dest_dir is None:
+        dest_dir = config.UPLOADS_DIR
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ext = "m4a" if media == "audio" else "mp4"
+    dst = dest_dir / f"adjust_{media}_{uuid.uuid4().hex[:10]}.{ext}"
+    raw_end = body.get("trim_end")
+    trim_end = None if raw_end in (None, "") else float(raw_end)
+    fps_raw = body.get("fps")
+    fps_val = None
+    if fps_raw not in (None, ""):
+        try:
+            fps_val = float(fps_raw)
+        except (TypeError, ValueError):
+            fps_val = None
+    try:
+        out = ffmpeg_ops.adjust_clip(
+            src, str(dst), adjust,
+            trim_start=float(body.get("trim_start") or 0.0),
+            trim_end=trim_end,
+            media=media,
+            bake_geometry=bake_geometry,
+            fps=fps_val,
+        )
+    except ffmpeg_ops.FfmpegError as exc:
+        raise HTTPException(400, str(exc))
+    try:
+        info = ffmpeg_ops.probe(out)
+    except Exception:
+        info = {}
+    try:
+        rel = Path(out).relative_to(config.PROJECTS_DIR)
+        url = f"/pmedia/{rel.as_posix()}"
+    except ValueError:
+        try:
+            rel = Path(out).relative_to(config.OUTPUTS)
+            url = f"/media/{rel.as_posix()}"
+        except ValueError:
+            url = ""
+    return {
+        "path": out.replace("\\", "/"),
+        "url": url,
+        "media": media,
+        "duration": float(info.get("duration") or 0.0),
+        "has_audio": bool(info.get("has_audio")),
+        "width": int(info.get("width") or 0),
+        "height": int(info.get("height") or 0),
+        "fps": float(info.get("fps") or 0.0),
+    }
 
 
 @app.post("/api/prepare_ref")

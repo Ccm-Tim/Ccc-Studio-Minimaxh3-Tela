@@ -105,6 +105,7 @@ DEFAULT_CONFIG = {
         "color_match": True,
         "color_match_strength": 0.6,
         "color_protect_frames": 12,
+        "merge_encoder": "x264",     # x264 | auto | nvenc (single-pass hard-cut merge)
         "fps": 24,
     },
 }

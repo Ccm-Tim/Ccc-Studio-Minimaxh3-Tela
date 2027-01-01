@@ -105,7 +105,7 @@ def allocate(jtype: str, out_dir: str | os.PathLike) -> Path | None:
     and daily sequence; image jobs use the image prefix and their own sequence.
     The chain container itself has no output file and is not numbered.
     """
-    if jtype == "chain":
+    if jtype in ("chain", "preview"):
         return None
     settings = get_settings()
     if not settings["enabled"]:

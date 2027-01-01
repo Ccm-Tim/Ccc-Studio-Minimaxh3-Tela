@@ -44,6 +44,7 @@
     "color_match": true,
     "color_match_strength": 0.6,
     "color_protect_frames": 12,
+    "merge_encoder": "x264",
     "fps": 24
   }
 }
