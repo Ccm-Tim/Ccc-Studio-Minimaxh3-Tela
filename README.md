@@ -6,7 +6,7 @@
 
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 推理引擎的本地 AI 视频创作工作台：项目工作台（Ccc Studio）+ 旧 WebUI 备用入口。生成、参考素材、实时预览、剪辑、合并、超分对比都在本地运行；不需要安装 Python/CUDA 运行环境，使用完整 Windows 包解压即可。
 
-- 当前公开版本：**v0.1.13**（见 [CHANGELOG.md](CHANGELOG.md)）
+- 当前公开版本：**v0.1.14**（见 [CHANGELOG.md](CHANGELOG.md)）
 - 仓库：<https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela>
 - 模型放置说明：[models/README.md](models/README.md)
 
@@ -16,7 +16,7 @@
 
 到仓库的 **[Releases](https://github.com/Ccm-Tim/Ccc-Studio-Minimaxh3-Tela/releases)** 页面下载：
 
-- `Ccc-Studio-Minimaxh3-Tela-v0.1.13-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 0.6.1 通用引擎（sm_86/89/120）、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
+- `Ccc-Studio-Minimaxh3-Tela-v0.1.14-windows-full.zip`：完整可运行包（含内嵌 Python、Tela 0.6.3 通用引擎（sm_86/89/120）、FFmpeg 和程序代码；**不含任何模型权重或用户素材**）。
 - 仓库源码（本页的 Code / zip）：只有程序代码、图标、启动脚本和文档，方便查看和 Review；需要自己准备运行环境。
 - 较大的运行库二进制因为 GitHub 单文件大小限制，不放进 Git，只放在 Releases。
 
@@ -32,7 +32,7 @@
 
 ## 显卡与驱动要求
 
-- 随包引擎为 **Tela v0.6.1 本地补丁构建**，包含 `sm_86` / `sm_89` / `sm_120`（含 Blackwell `sm_120a`）内核，支持 **RTX 30 / 40 / 50 系** NVIDIA 显卡（如 RTX 3060/3090、RTX 4080/4090、RTX 5080/5090）；不含 RTX 20 系（`sm_75`）内核。
+- 随包引擎为 **Tela v0.6.3 官方通用构建**（`tela-0.6.3-cu128-sm86-89-120-codec`），包含 `sm_86` / `sm_89` / `sm_120`（含 Blackwell `sm_120a`）内核，支持 **RTX 30 / 40 / 50 系** NVIDIA 显卡（如 RTX 3060/3090、RTX 4080/4090、RTX 5080/5090）；不含 RTX 20 系（`sm_75`）内核。
 - 需要安装支持 CUDA 12.8 及以上的 NVIDIA 显卡驱动（Windows 上一般为 R570 或更新；RTX 50 系请使用最新驱动）；不需要单独安装 CUDA Toolkit。
 - 推荐 16GB 显存 + 32GB 内存起步。12GB 及以下显存运行推荐的 INT8 H3 组合容易 OOM，需要降低分辨率/帧数或改用更低显存档位。
 - 实际可用性还取决于显存/内存和模型量化组合；首次使用请先用短低分辨率样片试跑。
